@@ -41,6 +41,8 @@ ROUTES = [
     ('POST', P + r'targets/(?P<target_id>\d+)/discovery-mode', 'Penty: set the discovery mode cvENGINE scans the target in on its own (manual: '
                                                               'never); body {discovery_mode}',
      lambda r, c, target_id, **k: penty.set_target_discovery_mode(c, int(target_id), _body(r).get('discovery_mode'))),
+    ('GET', P + r'targets/(?P<target_id>\d+)/scans', 'Penty: finished scans of a target newer than ?since_id= (cvENGINE\'s own monitoring '
+                                                     'included), oldest first', lambda r, c, target_id, **k: penty.target_scans(c, int(target_id), r.GET)),
     ('GET', P + r'checks', 'Penty: the check families a scan profile chooses from', lambda r, c, **k: checks.catalog()),
     ('GET', P + r'profiles', 'Penty: scan profiles', lambda r, c, **k: penty.list_profiles(c)),
     ('POST', P + r'profiles', 'Penty: create a scan profile; body {name, description, discovery: none|passive|standard|deep, checks: [...], force, '

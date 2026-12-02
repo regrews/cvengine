@@ -221,6 +221,26 @@ class PentyApiTests(TestCase):
         status, only = call(self.token, 'GET', API + f'scans/{scan.id}/findings?kind=match')
         self.assertEqual([f['kind'] for f in only['results']], ['match'])
 
+    def test_target_scans_list_finished_scans_with_their_kind(self):
+        engine = EngineType.objects.first()
+        own = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=2)
+        Subdomain.objects.create(name='a.example.com', target_domain=self.domain, scan_history=own)
+        retest = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=2,
+                                            tasks=['host_pipeline', 'retest'])
+        mine = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=2,
+                                          tasks=['host_pipeline'])
+        PentyScan.objects.create(scan=mine, profile_name='Port Scan')
+        ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)  # still running
+        status, data = call(self.token, 'GET', API + f'targets/{self.domain.id}/scans')
+        self.assertEqual(status, 200)
+        rows = {r['id']: r for r in data['results']}
+        self.assertEqual(list(rows), [own.id, retest.id, mine.id])
+        self.assertEqual((rows[own.id]['kind'], rows[own.id]['penty'], rows[own.id]['hosts']), ('discovery', False, ['a.example.com']))
+        self.assertEqual(rows[retest.id]['kind'], 'retest')
+        self.assertTrue(rows[mine.id]['penty'])
+        _, later = call(self.token, 'GET', API + f'targets/{self.domain.id}/scans?since_id={retest.id}')
+        self.assertEqual([r['id'] for r in later['results']], [mine.id])
+
     def test_finding_status_is_written_one_way(self):
         scan = self._scan_with_results()
         vuln = Vulnerability.objects.get(scan_history=scan)

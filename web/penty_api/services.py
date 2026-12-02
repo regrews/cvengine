@@ -458,6 +458,30 @@ def scan_activity(ctx, scan_id):
             for a in ScanActivity.objects.filter(scan_of=scan).order_by('time', 'id')]
 
 
+def target_scans(ctx, target_id, params):
+    """The finished scans of one target newer than ``since_id`` (oldest first, at most 50): what Penty imports from cvENGINE's own
+    monitoring. Each row says whether Penty started it (``penty``) and what it covered (``kind``: discovery of the whole target, or
+    ``hosts`` / ``retest`` of some hosts, named in ``hosts``)."""
+    from startScan.models import ScanHistory, Subdomain
+    domain, _ = _domain(ctx, target_id)
+    try:
+        since = int(params.get('since_id') or 0)
+    except (TypeError, ValueError):
+        raise ApiError(400, 'since_id must be a number', field='since_id')
+    rows = list(ScanHistory.objects.filter(domain=domain, id__gt=since, scan_status__in=(0, 2, 3)).select_related('domain__project')
+                .order_by('id')[:50])
+    penty_ids = set(PentyScan.objects.filter(scan_id__in=[r.id for r in rows]).values_list('scan_id', flat=True))
+    out = []
+    for scan in rows:
+        row = _scan(scan, detail=False)
+        tasks = scan.tasks or []
+        row['kind'] = 'retest' if 'retest' in tasks else 'hosts' if 'host_pipeline' in tasks else 'discovery'
+        row['penty'] = scan.id in penty_ids
+        row['hosts'] = list(Subdomain.objects.filter(scan_history=scan).order_by('name').values_list('name', flat=True)[:500])
+        out.append(row)
+    return {'count': len(out), 'results': out}
+
+
 # --- results ---------------------------------------------------------------------------------------------------------------------------
 
 def _host(sub):
