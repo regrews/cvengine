@@ -20,6 +20,7 @@
 !manage.py
 !migrate-entrypoint.sh
 !ownership.sh
+!penty_api
 !cvengine
 !recon_note
 !requirements.txt
