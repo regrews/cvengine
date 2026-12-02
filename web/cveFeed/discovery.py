@@ -735,6 +735,15 @@ def _stage(scan, title, name, run, failed=lambda result: bool(result.get('error'
     memo = f'stage:{name}'
     if current is not None and memo in current.memo:
         return current.memo[memo]
+    from penty_api import stage_gate  # Penty integration (fork): a scan Penty started runs only the stages of its profile
+    skipped = stage_gate.skip_reason(scan.id, name)
+    if skipped:
+        ScanActivity.objects.create(scan_of=scan, title=f'{title} (skipped)', name=name, time=timezone.now(), status=SUCCESS,
+                                    error_message=f'Skipped: {skipped}'[:290])
+        result = {**(fallback or {}), 'skipped': skipped}
+        if current is not None:
+            current.memo[memo] = stage_runs._jsonable(result)
+        return result
     stage_runs.stage(name)
     if current is None or not ScanActivity.objects.filter(scan_of=scan, name=name, status=RUNNING).exists():
         ScanActivity.objects.create(scan_of=scan, title=title, name=name, time=timezone.now(), status=RUNNING)
@@ -847,6 +856,12 @@ def _run_stages(scan_id, found, light_stream=None, targeted_stream=None, port_st
     if stopped(scan_id):
         return gone
     scan = ScanHistory.objects.select_related('domain').get(pk=scan_id)
+    from penty_api import stage_gate  # Penty integration (fork): a profile that asks for it runs every scanner, whatever another scan covered
+    force = force or stage_gate.forced(scan_id)
+    if hygiene and not stage_gate.allowed(scan_id, 'hygiene'):
+        hygiene = False
+    if hygiene_host and not stage_gate.allowed(scan_id, 'host_hygiene'):
+        hygiene_host = None
 
     nmap_kwargs = {'force': True} if force else {}
     if port_stage_run:  # a stage double (tests): replaces the Sentinel-backed port stage
@@ -1093,7 +1108,7 @@ def _announce(scan, result, summary=True):
 @scanner_wait.requeues(_named_hosts)
 def run_host_pipeline(domain_id, names, resolver=None, celery_id=None, retest=False, source_scan_id=None,
                       force=False, hygiene=False, assessment_id=None, by_person=False, assessment_ids=None, then=None, initiated_by_id=None,
-                      **stage_kwargs):
+                      scan_id=None, **stage_kwargs):
     """Take a handful of new hosts of a target (certificate transparency found them between scans) through the same stages
     a discovery ends with: resolve and record them, then nmap, the database exposure check, the light nuclei pass, CVE
     correlation and the targeted nuclei pass. The ledger still dedupes each scanner per asset, so a host or IP covered
@@ -1151,7 +1166,8 @@ def run_host_pipeline(domain_id, names, resolver=None, celery_id=None, retest=Fa
     if engine is None:
         raise RuntimeError('no scan engine is configured')
     now = timezone.now()
-    scan = ScanHistory.objects.create(domain=domain, scan_type=engine, start_scan_date=now, scan_status=QUEUED,
+    scan = ScanHistory.objects.filter(pk=scan_id, domain=domain).first() if scan_id else None  # Penty integration (fork): the scan Penty already made
+    scan = scan or ScanHistory.objects.create(domain=domain, scan_type=engine, start_scan_date=now, scan_status=QUEUED,
                                       initiated_by_id=initiated_by_id if by_person else None,  # the person a host assessment is for: its Sentinel tasks go first
                                       results_dir='/usr/src/scan_results',
                                       tasks=[HOST_PIPELINE_TASK, RETEST_TASK] if retest else [HOST_PIPELINE_TASK],

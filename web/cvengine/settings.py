@@ -154,6 +154,7 @@ INSTALLED_APPS = [
     'recon_note.apps.ReconNoteConfig',
     'cveFeed.apps.CveFeedConfig',
     'agentapi.apps.AgentapiConfig',
+    'penty_api.apps.PentyApiConfig',  # Penty integration (fork): scan profiles and /api/v1/penty/
     'django_ace',
     'django_celery_beat',
     'mathfilters',

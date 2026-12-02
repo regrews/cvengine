@@ -727,6 +727,8 @@ ROUTES = [
     ('POST', r'tokens', 'Create an API token (session only); body {name, read_only} or {name, scope: "inventory", project} for a host reporter token that can only post that project\'s inventory, or {name, scope: "findings", read_only} for an integration token that can only read findings and hosts and set remediation status and notes', tokens_create),
     ('DELETE', r'tokens/(?P<token_id>\d+)', 'Revoke a token (session only)', tokens_revoke),
 ]
+from penty_api.routes import ROUTES as PENTY_ROUTES  # noqa: E402 - Penty integration (fork): /api/v1/penty/
+ROUTES += PENTY_ROUTES
 NO_TOKEN_ROUTES = ('sentinels/bootstrap',)  # authenticated by their own one-time secret, not a bearer token
 MAX_ID_DIGITS = 18  # an id in a path longer than this cannot exist (the keys are 64-bit)
 READ_ONLY_POSTS =re.compile(r'^(projects|orgs)/[-\w]+/reports$')  # asking for a report changes nothing a read-only token protects

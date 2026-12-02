@@ -1,0 +1,223 @@
+"""Penty integration (fork): scan profiles, profiled scans, the stage gate and the /api/v1/penty/ result shapes."""
+from unittest import mock
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.utils import timezone
+
+from agentapi.auth import create_token
+from cveFeed.models import CVEEntry, CVEMatch, HygieneFinding
+from dashboard.models import Org, OrgMembership, Project, ProjectMembership
+from penty_api import checks, stage_gate
+from penty_api.models import PentyScan, ScanProfile
+from scanEngine.models import EngineType
+from startScan.models import IpAddress, Port, ScanHistory, Subdomain, Vulnerability
+from targetApp.models import Domain
+from tests.test_agentapi import call
+
+API = '/api/v1/penty/'
+
+
+class PentyApiTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        now = timezone.now()
+        cls.org = Org.objects.create(name='CyberWhiz', slug='cyberwhiz')
+        other = Org.objects.create(name='Other', slug='other')
+        cls.project = Project.objects.create(name='Client A', slug='client-a', insert_date=now, org=cls.org)
+        cls.foreign = Project.objects.create(name='Foreign', slug='foreign', insert_date=now, org=other)
+        cls.domain = Domain.objects.create(name='example.com', project=cls.project, insert_date=now, discovery_mode='manual')
+        cls.foreign_domain = Domain.objects.create(name='foreign.example', project=cls.foreign, insert_date=now)
+        EngineType.objects.create(engine_name='default', yaml_configuration='x', default_engine=True)
+        cls.admin = User.objects.create_user('penty-service', password='x')
+        OrgMembership.objects.create(user=cls.admin, org=cls.org, role='admin')
+        cls.member = User.objects.create_user('member', password='x')
+        ProjectMembership.objects.create(user=cls.member, project=cls.project, role='user')
+        _, cls.token = create_token(cls.admin, 'penty')
+        _, cls.member_token = create_token(cls.member, 'member')
+        _, cls.read_only = create_token(cls.admin, 'ro', read_only=True)
+
+    # --- profiles ---------------------------------------------------------------------------------------------------------------------
+
+    def test_system_profiles_are_seeded(self):
+        status, data = call(self.token, 'GET', API + 'profiles')
+        self.assertEqual(status, 200)
+        keys = {p['system_key']: p for p in data}
+        self.assertEqual(set(keys), set(checks.SYSTEM_PROFILES))
+        self.assertEqual(keys['port_scan']['discovery'], 'none')
+        self.assertIn('nmap_scan', keys['port_scan']['stages'])
+        self.assertNotIn('nuclei_targeted_scan', keys['port_scan']['stages'])
+
+    def test_profile_crud_and_validation(self):
+        status, created = call(self.token, 'POST', API + 'profiles', {'name': 'TLS only', 'discovery': 'none', 'checks': ['hygiene']})
+        self.assertEqual(status, 201)
+        self.assertEqual(created['checks'], ['hygiene'])
+        status, err = call(self.token, 'POST', API + 'profiles', {'name': 'Bad', 'discovery': 'none', 'checks': ['nope']})
+        self.assertEqual(status, 400)
+        self.assertEqual(err['field'], 'checks')
+        status, err = call(self.token, 'POST', API + 'profiles', {'name': 'tls ONLY', 'checks': []})
+        self.assertEqual(status, 409)
+        status, updated = call(self.token, 'PUT', API + f'profiles/{created["id"]}', {'checks': ['hygiene', 'ports']})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated['checks'], ['ports', 'hygiene'])  # catalog order
+        self.assertEqual(call(self.token, 'DELETE', API + f'profiles/{created["id"]}')[0], 200)
+        self.assertEqual(call(self.token, 'GET', API + f'profiles/{created["id"]}')[0], 404)
+
+    def test_system_key_create_is_idempotent(self):
+        status, data = call(self.token, 'POST', API + 'profiles', {'name': 'Port Scan', 'system_key': 'port_scan', 'discovery': 'none',
+                                                                   'checks': ['ports', 'web']})
+        self.assertEqual(status, 200)
+        self.assertEqual(ScanProfile.objects.filter(system_key='port_scan').count(), 1)
+        self.assertEqual(data['checks'], ['ports', 'web'])
+
+    def test_profiles_need_an_org_admin_and_a_writing_token(self):
+        self.assertEqual(call(self.member_token, 'POST', API + 'profiles', {'name': 'X', 'checks': []})[0], 403)
+        self.assertEqual(call(self.read_only, 'POST', API + 'profiles', {'name': 'X', 'checks': []})[0], 403)
+
+    # --- projects and targets ---------------------------------------------------------------------------------------------------------
+
+    def test_project_is_created_once(self):
+        status, first = call(self.token, 'POST', API + 'projects', {'name': 'Client B'})
+        self.assertEqual(status, 201)
+        status, again = call(self.token, 'POST', API + 'projects', {'name': 'client b'})
+        self.assertEqual(status, 200)
+        self.assertEqual(first['slug'], again['slug'])
+        self.assertEqual(Project.objects.get(slug=first['slug']).org, self.org)
+        self.assertEqual(call(self.member_token, 'POST', API + 'projects', {'name': 'Client C'})[0], 403)
+
+    def test_target_is_created_without_a_scan(self):
+        status, target = call(self.token, 'POST', API + 'targets', {'project_slug': 'client-a', 'name': 'Shop.Example.org.'})
+        self.assertEqual(status, 201)
+        self.assertEqual(target['name'], 'shop.example.org')
+        self.assertEqual(target['discovery_mode'], 'manual')
+        self.assertFalse(ScanHistory.objects.filter(domain_id=target['id']).exists())
+        self.assertEqual(call(self.token, 'POST', API + 'targets', {'project_slug': 'client-a', 'name': 'shop.example.org'})[0], 200)
+
+    def test_foreign_target_is_not_found(self):
+        self.assertEqual(call(self.token, 'GET', API + f'targets/{self.foreign_domain.id}')[0], 404)
+
+    # --- scans ------------------------------------------------------------------------------------------------------------------------
+
+    def _profile(self, key):
+        return ScanProfile.objects.get(system_key=key)
+
+    def test_host_scan_is_queued_with_the_profile_snapshot(self):
+        with mock.patch('penty_api.tasks.penty_host_scan.delay') as delay, self.captureOnCommitCallbacks(execute=True):
+            status, scan = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('port_scan').id,
+                                                                     'hosts': ['www.example.com', 'WWW.example.com'], 'external_ref': 'run-1'})
+        self.assertEqual(status, 201)
+        delay.assert_called_once_with(scan['id'])
+        self.assertEqual(scan['status_name'], 'queued')
+        self.assertEqual(scan['hosts'], ['www.example.com'])
+        self.assertEqual(scan['profile']['name'], 'Port Scan')
+        meta = PentyScan.objects.get(scan_id=scan['id'])
+        self.assertIn('nmap_scan', meta.stages)
+        # the same reference answers the same scan
+        status, again = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('port_scan').id,
+                                                                  'external_ref': 'run-1'})
+        self.assertEqual((status, again['id']), (200, scan['id']))
+        status, found = call(self.token, 'GET', API + 'scans?external_ref=run-1')
+        self.assertEqual([s['id'] for s in found['results']], [scan['id']])
+
+    def test_busy_target_is_a_conflict(self):
+        engine = EngineType.objects.first()
+        busy = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=-1)
+        status, err = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('nuclei').id})
+        self.assertEqual(status, 409)
+        self.assertEqual(err['active_scan_id'], busy.id)
+
+    def test_hosts_must_be_under_the_target(self):
+        status, err = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('nuclei').id,
+                                                                'hosts': ['evil.org']})
+        self.assertEqual(status, 400)
+        self.assertEqual(err['field'], 'hosts')
+
+    def test_discovery_profile_starts_a_discovery(self):
+        with mock.patch('cveFeed.tasks.run_bbot_discovery.delay') as delay:
+            status, scan = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('recon').id})
+        self.assertEqual(status, 201)
+        delay.assert_called_once()
+        self.assertEqual(scan['kind'], 'discovery')
+        self.assertEqual(PentyScan.objects.get(scan_id=scan['id']).discovery, 'standard')
+        self.domain.refresh_from_db()
+        self.assertEqual(self.domain.discovery_mode, 'manual')  # a Penty scan never changes how cvENGINE scans the target on its own
+
+    def test_stop(self):
+        with mock.patch('penty_api.tasks.penty_host_scan.delay'):
+            _, scan = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('nuclei').id})
+        status, stopped = call(self.token, 'POST', API + f'scans/{scan["id"]}/stop')
+        self.assertEqual((status, stopped['status_name']), (200, 'aborted'))
+        self.assertEqual(call(self.token, 'POST', API + f'scans/{scan["id"]}/stop')[0], 409)
+
+    # --- stage gate -------------------------------------------------------------------------------------------------------------------
+
+    def test_stage_gate(self):
+        engine = EngineType.objects.first()
+        plain = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)
+        self.assertIsNone(stage_gate.skip_reason(plain.id, 'wpscan'))  # an unprofiled scan runs everything
+        self.assertFalse(stage_gate.forced(plain.id))
+        profiled = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)
+        PentyScan.objects.create(scan=profiled, profile_name='Port Scan', stages=checks.stages_for(['ports']))
+        self.assertIsNone(stage_gate.skip_reason(profiled.id, 'nmap_scan'))
+        self.assertIsNone(stage_gate.skip_reason(profiled.id, 'cve_correlation'))
+        self.assertIn('Port Scan', stage_gate.skip_reason(profiled.id, 'wpscan'))
+        self.assertTrue(stage_gate.forced(profiled.id))
+
+    def test_skipped_stage_is_recorded_and_returns_its_fallback(self):
+        from cveFeed.discovery import _stage
+        from startScan.models import ScanActivity
+        engine = EngineType.objects.first()
+        scan = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)
+        PentyScan.objects.create(scan=scan, profile_name='Port Scan', stages=checks.stages_for(['ports']))
+        ran = mock.Mock(return_value={'sites': 1})
+        result = _stage(scan, 'WordPress detection and scan', 'wpscan', ran, fallback={'sites': 0})
+        ran.assert_not_called()
+        self.assertEqual(result['sites'], 0)
+        self.assertIn('skipped', result)
+        self.assertTrue(ScanActivity.objects.filter(scan_of=scan, name='wpscan', title__endswith='(skipped)').exists())
+
+    # --- results ----------------------------------------------------------------------------------------------------------------------
+
+    def _scan_with_results(self):
+        engine = EngineType.objects.first()
+        scan = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=2)
+        sub = Subdomain.objects.create(name='www.example.com', target_domain=self.domain, scan_history=scan, http_status=200, page_title='Home')
+        ip = IpAddress.objects.create(address='203.0.113.9')
+        sub.ip_addresses.add(ip)
+        ip.ports.add(Port.objects.create(number=443, service_name='https', product='nginx', version='1.18.0'))
+        Vulnerability.objects.create(scan_history=scan, subdomain=sub, target_domain=self.domain, name='Exposed panel', severity=2,
+                                     template_id='exposed-panel', source='nuclei', http_url='https://www.example.com/admin', type='http')
+        cve = CVEEntry.objects.create(cve_id='CVE-2099-7', cvss=9.8, kev=True, title='nginx bug')
+        CVEMatch.objects.create(cve_entry=cve, subdomain=sub, scan_history=scan, matched_product='nginx', matched_version='1.18.0')
+        HygieneFinding.objects.create(domain=self.domain, host='www.example.com', check_name='dmarc_missing', severity=2, title='No DMARC')
+        return scan
+
+    def test_scan_hosts_and_findings(self):
+        scan = self._scan_with_results()
+        status, hosts = call(self.token, 'GET', API + f'scans/{scan.id}/hosts')
+        self.assertEqual(status, 200)
+        host = hosts['results'][0]
+        self.assertEqual(host['name'], 'www.example.com')
+        self.assertEqual(host['ip_addresses'][0]['ports'][0]['product'], 'nginx')
+        status, findings = call(self.token, 'GET', API + f'scans/{scan.id}/findings')
+        self.assertEqual(status, 200)
+        by_kind = {f['kind']: f for f in findings['results']}
+        self.assertEqual(set(by_kind), {'vulnerability', 'match', 'hygiene'})
+        self.assertEqual(by_kind['vulnerability']['check_id'], 'exposed-panel')
+        self.assertEqual(by_kind['match']['severity'], 4)
+        self.assertTrue(by_kind['match']['kev'])
+        self.assertEqual(by_kind['hygiene']['check_id'], 'hygiene:dmarc_missing')
+        status, only = call(self.token, 'GET', API + f'scans/{scan.id}/findings?kind=match')
+        self.assertEqual([f['kind'] for f in only['results']], ['match'])
+
+    def test_finding_status_is_written_one_way(self):
+        scan = self._scan_with_results()
+        vuln = Vulnerability.objects.get(scan_history=scan)
+        status, out = call(self.token, 'POST', API + 'findings/status', {'items': [{'kind': 'vulnerability', 'id': vuln.id},
+                                                                                   {'kind': 'vulnerability', 'id': 999999}],
+                                                                         'status': 'false_positive', 'note': 'Penty triage'})
+        self.assertEqual(status, 200)
+        self.assertEqual(out['updated'], 1)
+        self.assertFalse(out['results'][1]['ok'])
+        vuln.refresh_from_db()
+        self.assertEqual(vuln.remediation_status, 'false_positive')
