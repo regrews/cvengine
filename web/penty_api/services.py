@@ -156,12 +156,33 @@ def get_target(ctx, target_id):
     return _target(domain)
 
 
+PENTY_MAX_RAISE = 'standard'  # the deepest mode the Penty integration may raise a target to on its own
+
+
 def set_target_discovery_mode(ctx, target_id, discovery_mode):
     """``manual`` keeps cvENGINE from scanning the target on its own (only Penty starts scans); the other modes let its own continuous
-    monitoring run in that mode."""
+    monitoring run in that mode.
+
+    cvENGINE lets an API token only lower this mode (a person raises it in the web interface). Penty decides it per project type (a managed
+    service is monitored, every other project is manual), so the Penty integration may also raise it, up to ``standard`` and only for an
+    administrator of the target's organization; every change is audited as coming from Penty. ``deep`` stays a person's choice."""
+    from cveFeed.admin_api import audit
+    from targetApp.models import Domain
     domain, project = _domain(ctx, target_id, write=True)
-    svc.set_target_discovery_mode(ctx, project.slug, domain.id, discovery_mode)
-    domain.refresh_from_db()
+    if discovery_mode not in {m for m, _label in Domain.DISCOVERY_MODES}:
+        raise ApiError(400, 'discovery_mode must be standard, deep, passive or manual', field='discovery_mode')
+    order = ('manual', 'passive', 'standard', 'deep')
+    raising = order.index(discovery_mode) > order.index(domain.discovery_mode)
+    if raising and order.index(discovery_mode) > order.index(PENTY_MAX_RAISE):
+        raise ApiError(403, f'discovery_mode: the Penty integration raises a target to {PENTY_MAX_RAISE} at most; a person chooses deep',
+                       field='discovery_mode')
+    if raising and not (ctx.user.is_superuser or roles.can_manage_org(ctx.user, project.org_id)):
+        raise ApiError(403, 'discovery_mode: raising it needs the admin role of the organization', field='discovery_mode')
+    if domain.discovery_mode != discovery_mode:
+        audit(ctx.user, 'target.discovery_mode', domain.name, project.org, project=project.slug, was=domain.discovery_mode,
+              now=discovery_mode, via='penty')
+        domain.discovery_mode = discovery_mode
+        domain.save(update_fields=['discovery_mode'])
     return _target(domain)
 
 

@@ -93,6 +93,17 @@ class PentyApiTests(TestCase):
         self.assertFalse(ScanHistory.objects.filter(domain_id=target['id']).exists())
         self.assertEqual(call(self.token, 'POST', API + 'targets', {'project_slug': 'client-a', 'name': 'shop.example.org'})[0], 200)
 
+    def test_discovery_mode_can_be_raised_to_standard_by_an_org_admin(self):
+        status, target = call(self.token, 'POST', API + f'targets/{self.domain.id}/discovery-mode', {'discovery_mode': 'standard'})
+        self.assertEqual((status, target['discovery_mode']), (200, 'standard'))
+        status, err = call(self.token, 'POST', API + f'targets/{self.domain.id}/discovery-mode', {'discovery_mode': 'deep'})
+        self.assertEqual(status, 403)
+        self.assertEqual(call(self.token, 'POST', API + f'targets/{self.domain.id}/discovery-mode', {'discovery_mode': 'manual'})[0], 200)
+        # a project member who is not an organization admin may lower it, never raise it
+        self.assertEqual(call(self.member_token, 'POST', API + f'targets/{self.domain.id}/discovery-mode', {'discovery_mode': 'passive'})[0], 403)
+        from dashboard.models import AuditLog
+        self.assertTrue(AuditLog.objects.filter(action='target.discovery_mode', detail__via='penty').exists())
+
     def test_foreign_target_is_not_found(self):
         self.assertEqual(call(self.token, 'GET', API + f'targets/{self.foreign_domain.id}')[0], 404)
 
