@@ -241,6 +241,33 @@ class PentyApiTests(TestCase):
         _, later = call(self.token, 'GET', API + f'targets/{self.domain.id}/scans?since_id={retest.id}')
         self.assertEqual([r['id'] for r in later['results']], [mine.id])
 
+    def test_secrets_and_routes_are_findings(self):
+        from cveFeed.models import RouteAuth, SecretFinding, SecretOccurrence
+        scan = self._scan_with_results()
+        secret = SecretFinding.objects.create(project=self.project, domain=self.domain, fingerprint='f' * 64, provider='aws', kind='aws-access-key',
+                                              klass='S', masked='AKIA…XYZ', severity=4, status='live', access={'level': 'admin'})
+        SecretOccurrence.objects.create(finding=secret, project=self.project, domain=self.domain, scan=scan, host='www.example.com',
+                                        url='https://www.example.com/app.js', source='kingfisher', rule_id='aws')
+        SecretOccurrence.objects.create(finding=secret, project=self.project, domain=self.domain, scan=scan, host='www.example.com',
+                                        url='https://www.example.com/other.js', source='kingfisher', rule_id='aws')
+        RouteAuth.objects.create(project=self.project, domain=self.domain, host='www.example.com', url='https://www.example.com/admin',
+                                 path='/admin', auth_state='open', http_status=200)
+        RouteAuth.objects.create(project=self.project, domain=self.domain, host='www.example.com', url='https://www.example.com/login',
+                                 path='/login', auth_state='login', http_status=200)
+        status, data = call(self.token, 'GET', API + f'scans/{scan.id}/findings')
+        self.assertEqual(status, 200)
+        secrets = [f for f in data['results'] if f['kind'] == 'secret']
+        self.assertEqual(len(secrets), 1)  # one finding per secret and host, however many pages serve it
+        self.assertEqual(secrets[0]['severity'], 4)
+        self.assertNotIn('AKIA', secrets[0]['check_id'])
+        self.assertIn('access:admin', secrets[0]['tags'])
+        routes = [f for f in data['results'] if f['kind'] == 'route']
+        self.assertEqual([r['check_id'] for r in routes], ['route:open-admin'])
+        status, out = call(self.token, 'POST', API + 'findings/status', {'items': [{'kind': 'secret', 'id': secret.id}], 'status': 'false_positive'})
+        self.assertEqual(out['updated'], 1)
+        secret.refresh_from_db()
+        self.assertEqual(secret.status, 'false_positive')
+
     def test_finding_status_is_written_one_way(self):
         scan = self._scan_with_results()
         vuln = Vulnerability.objects.get(scan_history=scan)

@@ -571,13 +571,64 @@ def _hygiene_row(f):
             'remediation_status': f.remediation_status, 'open': f.status == 'open', 'first_seen': _iso(f.first_seen)}
 
 
+SECRET_SEVERITY_FLOOR = {'S': 3, 'P': 1, 'I': 0}  # server secret, publishable (browser) key, identifier
+
+
+def _secret_row(secret, occurrence):
+    """One exposed secret as a finding of the host it was seen on. Its identity is the secret itself (cvENGINE's fingerprint of the value),
+    never the value: the same key on the same host is one finding however many pages serve it."""
+    from cveFeed.secrets_catalog import QUIET_STATUSES
+    access = secret.access or {}
+    level = access.get('level') or ''
+    severity = max(0, min(4, secret.severity or SECRET_SEVERITY_FLOOR.get(secret.klass, 1)))
+    what = secret.provider or secret.kind
+    parts = [f'{what} credential exposed ({secret.masked})']
+    if secret.validation_outcome:
+        parts.append(f'validation: {secret.validation_outcome}')
+    if level:
+        parts.append(f'access: {level}')
+    if secret.severity_basis:
+        parts.append(secret.severity_basis)
+    return {'key': f'secret:{secret.id}', 'kind': 'secret', 'id': secret.id, 'check_id': f'secret:{secret.kind}:{secret.fingerprint[:16]}',
+            'source': 'secrets', 'name': f'Exposed {what} credential', 'severity': severity, 'host': occurrence.host or None,
+            'port': None, 'url': occurrence.url, 'protocol': 'secret', 'matcher_name': None, 'cves': [], 'cwes': ['CWE-798'],
+            'cvss_score': None, 'cvss_vector': None, 'description': '. '.join(parts) + '.', 'impact': None,
+            'remediation': 'Revoke the credential at its provider, issue a new one and remove it from the pages and scripts that serve it.',
+            'references': [], 'tags': [t for t in ('secret', secret.provider, f'klass:{secret.klass}', secret.status, level and f'access:{level}') if t],
+            'request': None, 'response': None, 'curl': None, 'heat': None, 'kev': None, 'exploit': None, 'product': None, 'version': None,
+            'evidence': {'masked': secret.masked, 'status': secret.status, 'validation': secret.validation_outcome, 'access': access,
+                         'occurrences': secret.occurrence_count},
+            'remediation_status': secret.remediation_status, 'open': secret.status not in QUIET_STATUSES and secret.remediation_status != 'false_positive',
+            'first_seen': _iso(secret.first_seen)}
+
+
+def _route_row(route):
+    """A web route that answers without sign-in and is an admin path or serves sensitive data (cvENGINE's own triage rule)."""
+    sensitive = route.sensitive or {}
+    exposing = route.sensitive_score > 0
+    kinds = ', '.join(sorted(str(k) for k in sensitive.keys())[:6]) if isinstance(sensitive, dict) else ''
+    name = f'Sensitive data served without sign-in: {route.path}' if exposing else f'Admin route open without sign-in: {route.path}'
+    return {'key': f'route:{route.id}', 'kind': 'route', 'id': route.id,
+            'check_id': 'route:sensitive-data' if exposing else 'route:open-admin', 'source': 'route', 'name': name[:500],
+            'severity': 3 if exposing else 2, 'host': route.host, 'port': None, 'url': route.url, 'protocol': 'http', 'matcher_name': None,
+            'cves': [], 'cwes': ['CWE-306'] if not exposing else ['CWE-200'], 'cvss_score': None, 'cvss_vector': None,
+            'description': (f'{route.url} answered HTTP {route.http_status} without authentication'
+                            + (f' and served: {kinds}' if kinds else '') + (f' (page title: {route.title})' if route.title else '') + '.'),
+            'impact': None, 'remediation': 'Put the route behind authentication or remove it from the public site.', 'references': [],
+            'tags': [t for t in ('route', 'sensitive' if exposing else 'admin') if t], 'request': None, 'response': None, 'curl': None,
+            'heat': None, 'kev': None, 'exploit': None, 'product': None, 'version': None,
+            'evidence': {'auth_state': route.auth_state, 'http_status': route.http_status, 'sensitive': sensitive, 'title': route.title},
+            'remediation_status': None, 'open': route.retired_at is None, 'first_seen': _iso(route.first_seen)}
+
+
 def scan_findings(ctx, scan_id, params):
     """Every finding of the hosts this scan covered, one shape for all kinds: the scanner findings stored on the scan, the CVE matches of its
-    hosts and the open hygiene findings of those hosts. ``kind`` narrows to one of vulnerability, match, hygiene."""
+    hosts, the open hygiene findings of those hosts, the exposed secrets seen on them and the open web routes (an admin path or sensitive
+    data without sign-in) this scan checked. ``kind`` narrows to one of vulnerability, match, hygiene, secret, route."""
     from cveFeed.models import CVEMatch, HygieneFinding
     from startScan.models import Subdomain, Vulnerability
     scan = _scan_row(ctx, scan_id)
-    kinds = {str(params.get('kind') or '').strip()} - {''} or {'vulnerability', 'match', 'hygiene'}
+    kinds = {str(params.get('kind') or '').strip()} - {''} or {'vulnerability', 'match', 'hygiene', 'secret', 'route'}
     rows = []
     if 'vulnerability' in kinds:
         rows += [_vulnerability(v) for v in Vulnerability.objects.filter(scan_history=scan).select_related('subdomain')
@@ -587,6 +638,24 @@ def scan_findings(ctx, scan_id, params):
     if 'hygiene' in kinds:
         names = list(Subdomain.objects.filter(scan_history=scan).values_list('name', flat=True)) + [scan.domain.name]
         rows += [_hygiene_row(f) for f in HygieneFinding.objects.filter(domain=scan.domain, host__in=names, status='open').order_by('id')]
+    if 'secret' in kinds or 'route' in kinds:
+        from django.db.models import Q
+        names = set(Subdomain.objects.filter(scan_history=scan).values_list('name', flat=True)) | {scan.domain.name}
+        since = scan.start_scan_date
+    if 'secret' in kinds:
+        from cveFeed.models import SecretOccurrence
+        seen = {}
+        occurrences = SecretOccurrence.objects.filter(project_id=scan.domain.project_id, retired_at__isnull=True).filter(
+            Q(scan=scan) | Q(host__in=names, last_seen__gte=since)).select_related('finding').order_by('id')
+        for o in occurrences:
+            seen.setdefault((o.finding_id, o.host), o)  # one finding per secret and host
+        rows += [_secret_row(o.finding, o) for o in seen.values()]
+    if 'route' in kinds:
+        from cveFeed.models import RouteAuth
+        from cveFeed.triage import ADMIN_PATH
+        routes = RouteAuth.objects.filter(project_id=scan.domain.project_id, domain=scan.domain, host__in=names, auth_state='open',
+                                          checked_at__gte=since).filter(Q(sensitive_score__gt=0) | Q(path__iregex=ADMIN_PATH.pattern)).order_by('id')
+        rows += [_route_row(r) for r in routes]
     return _paged(rows, params, lambda r: r)
 
 
@@ -604,8 +673,12 @@ def _finding_project(kind, finding_id):
     elif kind == 'hygiene':
         row = HygieneFinding.objects.filter(id=finding_id).select_related('domain__project').first()
         project = row.domain.project if row else None
+    elif kind == 'secret':
+        from cveFeed.models import SecretFinding
+        row = SecretFinding.objects.filter(id=finding_id).select_related('project').first()
+        project = row.project if row else None
     else:
-        raise ApiError(400, 'kind must be match, vulnerability or hygiene')
+        raise ApiError(400, 'kind must be match, vulnerability, hygiene or secret (a web route has no remediation workflow)')
     if project is None:
         raise ApiError(404, 'finding not found')
     return project
@@ -629,7 +702,12 @@ def set_finding_status(ctx, data):
         try:
             finding_id = int((item or {}).get('id'))
             project = _finding_project(kind, finding_id)
-            svc.update_finding_status(ctx, project.slug, kind, finding_id, status=status, note=note)
+            if kind == 'secret':  # a secret has its own lifecycle: a false positive is one, accepted risk is "accepted", open is unverified
+                from agentapi import secrets_api
+                secrets_api.set_secret_status(ctx, project.slug, finding_id, {
+                    'status': {'false_positive': 'false_positive', 'accepted_risk': 'accepted'}.get(status, 'unverified'), 'note': note})
+            else:
+                svc.update_finding_status(ctx, project.slug, kind, finding_id, status=status, note=note)
             results.append({'kind': kind, 'id': finding_id, 'ok': True})
         except (TypeError, ValueError):
             results.append({'kind': kind, 'id': (item or {}).get('id'), 'ok': False, 'error': 'id must be a number'})
