@@ -174,6 +174,28 @@ class PentyApiTests(TestCase):
         self.assertIn('Port Scan', stage_gate.skip_reason(profiled.id, 'wpscan'))
         self.assertTrue(stage_gate.forced(profiled.id))
 
+    def test_host_hygiene_follows_the_profile(self):
+        engine = EngineType.objects.first()
+        plain = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)
+        self.assertFalse(stage_gate.host_hygiene(plain.id))  # cvENGINE's own scans keep the background sweep of the target
+        ports = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)
+        PentyScan.objects.create(scan=ports, profile_name='Port Scan', stages=checks.stages_for(['ports']))
+        self.assertFalse(stage_gate.host_hygiene(ports.id))
+        full = ScanHistory.objects.create(domain=self.domain, scan_type=engine, start_scan_date=timezone.now(), scan_status=1)
+        PentyScan.objects.create(scan=full, profile_name='Full Scan', stages=checks.stages_for(['ports', 'hygiene']))
+        self.assertTrue(stage_gate.host_hygiene(full.id))
+
+    def test_a_penty_host_scan_checks_the_hygiene_of_its_hosts(self):
+        from cveFeed import discovery
+        with mock.patch('penty_api.tasks.penty_host_scan.delay'), self.captureOnCommitCallbacks(execute=True):
+            _, scan = call(self.token, 'POST', API + 'scans', {'target_id': self.domain.id, 'profile_id': self._profile('full').id,
+                                                               'hosts': ['www.example.com'], 'external_ref': 'run-hyg'})
+        with mock.patch('cveFeed.discovery._run_stages', return_value={'status': 2}) as stages, mock.patch('cvengine.tasks.persist_bbot_result'):
+            discovery.run_host_pipeline(self.domain.id, ['www.example.com'], resolver=lambda names: {(n, '93.184.216.34') for n in names},
+                                        by_person=True, scan_id=scan['id'])
+        stages.assert_called_once()
+        self.assertEqual(stages.call_args.kwargs['hygiene_host'], ['www.example.com'])
+
     def test_skipped_stage_is_recorded_and_returns_its_fallback(self):
         from cveFeed.discovery import _stage
         from startScan.models import ScanActivity

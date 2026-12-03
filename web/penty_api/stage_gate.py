@@ -25,3 +25,10 @@ def forced(scan_id):
     """Whether the scan's profile asks every scanner to run even on hosts another scan covered within its window."""
     meta = _meta(scan_id)
     return bool(meta and meta['force'])
+
+
+def host_hygiene(scan_id):
+    """Whether a Penty scan checks the TLS and email hygiene of its own hosts inside the scan (so its findings come with the scan).
+    False for a scan Penty did not start: cvENGINE's own scans keep their behaviour (a background sweep of the whole target)."""
+    meta = _meta(scan_id)
+    return bool(meta) and 'host_hygiene' in (meta['stages'] or [])

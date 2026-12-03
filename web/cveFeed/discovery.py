@@ -1240,7 +1240,9 @@ def run_host_pipeline(domain_id, names, resolver=None, celery_id=None, retest=Fa
                 SCAN.move(ScanHistory.objects.filter(pk=scan.pk), FAILED, stop_scan_date=timezone.now(), error_message=message)
                 return {**found, 'status': 'inconclusive', 'error': message, **({'per_host': per_host} if per_host else {})}
             scanned = [n for n in wanted if n in resolved_names] if force else wanted  # the hosts the stages have something to do for
-            kwargs = dict(hygiene=hygiene, hygiene_host=scanned if assessment_ids else None, retest=retest, force=force, by_person=by_person,
+            from penty_api import stage_gate  # Penty integration (fork): a Penty scan whose profile has TLS/email hygiene checks its own hosts
+            host_hygiene = bool(assessment_ids) or stage_gate.host_hygiene(scan.id)
+            kwargs = dict(hygiene=hygiene, hygiene_host=scanned if host_hygiene else None, retest=retest, force=force, by_person=by_person,
                           **stage_kwargs)
             from agentapi import stage_runs
             # the stages wait on Sentinels without this worker when they can; ``then`` is what the caller does with the result then
