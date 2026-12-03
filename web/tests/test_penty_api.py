@@ -379,10 +379,13 @@ class DirectoryScanTests(TestCase):
         self.assertTrue(dirscan.paths_under('/admin', 1)[0].startswith('/admin/'))
 
     def test_is_directory(self):
-        row = lambda path, status, location='': {'path': path, 'status': status, 'location': location}  # noqa: E731
+        def row(path, status, location='', title='', length=0):
+            return {'path': path, 'status': status, 'location': location, 'title': title, 'length': length}
         self.assertTrue(dirscan.is_directory(row('/admin', 301, 'https://example.com/admin/')))
         self.assertTrue(dirscan.is_directory(row('/uploads', 403)))
-        self.assertTrue(dirscan.is_directory(row('/api', 200)))
+        self.assertTrue(dirscan.is_directory(row('/api', 200, title='API')))
+        self.assertTrue(dirscan.is_directory(row('/docs', 200, length=4000)))
+        self.assertFalse(dirscan.is_directory(row('/healthz', 200, length=2)))  # a health answer, not a directory's page
         self.assertFalse(dirscan.is_directory(row('/backup.zip', 200)))
         self.assertFalse(dirscan.is_directory(row('/login', 302, '/sso/start')))
         self.assertFalse(dirscan.is_directory(row('/secure', 401)))
@@ -430,6 +433,25 @@ class DirectoryScanTests(TestCase):
             summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
         self.assertEqual(summary['hosts'], 1)
         self.assertEqual(len(site.asked), 10)
+
+    def test_is_rewrite(self):
+        self.assertTrue(dirscan.is_rewrite('/login.html', 301, '/login'))
+        self.assertTrue(dirscan.is_rewrite('/index.html', 308, 'https://example.com/index'))
+        self.assertTrue(dirscan.is_rewrite('/healthz/readme.html', 301, '/healthz/readme'))
+        self.assertFalse(dirscan.is_rewrite('/login.html', 200, ''))
+        self.assertFalse(dirscan.is_rewrite('/admin', 301, '/admin/'))  # a directory's trailing slash
+        self.assertFalse(dirscan.is_rewrite('/old.php', 301, '/new'))  # a real move
+
+    def test_clean_url_rewrites_and_health_answers_are_not_a_pool(self):
+        scan = self._scan()
+        self._host(scan, 'app.example.com')
+        rewrites = {p: _fp(301, location=p.rsplit('.', 1)[0]) for p in ('/login.html', '/readme.html', '/swagger-ui.html', '/index.html')}
+        site = FakeSite({'/healthz': _fp(200, length=2), '/admin.php': _fp(200, 'Admin', 900), **rewrites})
+        with mock.patch.dict('os.environ', {'PENTY_DIRSCAN_DEPTH': '2'}):
+            summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
+        self.assertEqual(sorted(DiscoveredPath.objects.values_list('path', flat=True)), ['/admin.php', '/healthz'])
+        self.assertEqual(summary['levels'], 1)  # /healthz is not asked into
+        self.assertFalse([p for _, p in site.asked if p.startswith('/healthz/')])
 
     def test_a_directory_that_answers_every_path_alike_is_not_a_pool_of_paths(self):
         scan = self._scan()

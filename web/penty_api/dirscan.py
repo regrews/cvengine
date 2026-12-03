@@ -15,7 +15,8 @@ edge answers with a challenge is left alone for the rest of its task. This modul
 * the paths go in chunks of the contract's 100, one host per task, the hosts interleaved, so the tasks of a level run side by side
   (``CVENGINE_STAGE_PARALLEL``) at ``PENTY_DIRSCAN_GAP`` seconds between two requests of a task;
 * an answer counts when its status is one of ``THERE`` and it is not the server's answer to a path nobody serves (the task's baseline, and the
-  host's stored front page): the soft-404 rule of ``subdir_apps.is_catch_all``.
+  host's stored front page): the soft-404 rule of ``subdir_apps.is_catch_all``; nor a clean-URL rewrite (``is_rewrite``: ``/x.html`` -> ``/x``),
+  nor a directory's catch-all answer (``drop_catch_all``).
 
 Each path found is a ``DiscoveredPath`` row of the target (one per host, scheme, port and path), refreshed when a later scan sees it again;
 Penty reads the rows a scan saw through ``GET /api/v1/penty/scans/<id>/paths``."""
@@ -44,6 +45,7 @@ DEFAULTS = {'PENTY_DIRSCAN_DIR_WORDS': 3000, 'PENTY_DIRSCAN_FILE_WORDS': 1000, '
             'PENTY_DIRSCAN_SUB_FILE_WORDS': 300, 'PENTY_DIRSCAN_DEPTH': 2, 'PENTY_DIRSCAN_MAX_RECURSE': 10}
 DEFAULT_GAP = 0.5
 DIRECTORY_STATUSES = (200, 403)  # a directory that serves something, or one that exists and refuses a listing
+MIN_PAGE_LENGTH = 256  # a 200 with no title and a smaller body is a status or health answer (/healthz: "ok"), not a directory's page
 CDN_MARKERS = ('cloudflare', 'akamai', 'fastly', 'cloudfront', 'incapsula', 'imperva', 'sucuri', 'edgecast', 'stackpath', 'azure front door',
                'azure cdn', 'cdn77', 'bunnycdn', 'keycdn', 'limelight', 'netlify edge', 'vercel edge')
 
@@ -116,12 +118,14 @@ def chunks_of(paths, size=PATHS_PER_TASK):
 
 
 def is_directory(row):
-    """Whether a found path is a directory worth asking into: no extension on its last segment, and it serves something (200), refuses a
-    listing (403) or redirects to itself with a trailing slash."""
+    """Whether a found path is a directory worth asking into: no extension on its last segment, and it serves a page (200 with a title or at
+    least ``MIN_PAGE_LENGTH`` bytes), refuses a listing (403) or redirects to itself with a trailing slash."""
     path = row['path'].rstrip('/')
     last = path.rsplit('/', 1)[-1]
     if not last or '.' in last:
         return False
+    if row['status'] == 200:
+        return bool(row['title']) or row['length'] >= MIN_PAGE_LENGTH
     if row['status'] in DIRECTORY_STATUSES:
         return True
     if row['status'] in (301, 302):
@@ -193,6 +197,18 @@ def task_target(project_id, host, paths, root=None):
 
 # ----------------------------------------------------------------------------- what answered
 
+def is_rewrite(path, status, location):
+    """Whether an answer is the server's clean-URL rewrite rather than something at ``path``: a redirect to the same path without its
+    extension (``/login.html`` -> ``/login``), which such a server answers for any name."""
+    if status not in (301, 302, 307, 308) or not location:
+        return False
+    head, _, last = path.rstrip('/').rpartition('/')
+    if '.' not in last:
+        return False
+    stem = head + '/' + last.rsplit('.', 1)[0]
+    return urlsplit(location).path.rstrip('/') == stem
+
+
 def found_paths(report, root=None):
     """``[{'path', 'source', 'status', 'title', 'length', 'location', 'server'}]``: the answers of one host's report that are something there,
     not the server's catch-all answer."""
@@ -201,7 +217,8 @@ def found_paths(report, root=None):
     out = []
     for answer in report.get('answers') or []:
         fp = answer.get('fingerprint') or {}
-        if int(fp.get('status') or 0) not in THERE or subdir_apps.is_catch_all(fp, baselines):
+        status = int(fp.get('status') or 0)
+        if status not in THERE or subdir_apps.is_catch_all(fp, baselines) or is_rewrite(answer['path'], status, fp.get('location')):
             continue
         out.append({'path': answer['path'][:500], 'source': (answer.get('source') or '')[:20], 'status': int(fp['status']),
                     'title': (fp.get('title') or '')[:200], 'length': int(fp.get('length') or 0), 'location': (fp.get('location') or '')[:500],
