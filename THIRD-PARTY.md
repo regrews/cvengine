@@ -115,3 +115,9 @@ cvENGINE talks to [Anthropic](https://www.anthropic.com), [OpenAI](https://opena
 | [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-python) 2.3.0 and its pinned dependencies | Apache-2.0 (SDK) and MIT, BSD-3-Clause, Apache-2.0, PSF-2.0 for the rest, per their package metadata | The AI reviewer image only (`reviewer/requirements.txt`) |
 
 The libraries in `web/requirements.txt` are installed from PyPI under their own licenses. Which tools run in which image, with their versions and licenses, is also on the About page of every install (`web/cveFeed/software.py`).
+
+## SecLists (Penty directory scan wordlists)
+
+`web/penty_api/data/dirscan_dirs.txt` and `dirscan_files.txt` append `Discovery/Web-Content/raft-small-directories.txt` and
+`raft-small-files.txt` from [SecLists](https://github.com/danielmiessler/SecLists) (MIT License, Copyright (c) 2018 Daniel Miessler), after the
+curated Penty entries; the license is in `web/penty_api/data/SECLISTS-LICENSE`.
