@@ -22,6 +22,7 @@ Penty reads the rows a scan saw through ``GET /api/v1/penty/scans/<id>/paths``."
 import contextlib
 import logging
 import os
+from collections import Counter, defaultdict
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -208,6 +209,50 @@ def found_paths(report, root=None):
     return out
 
 
+CATCH_ALL_MIN = 5  # a directory's answer counts as its catch-all when at least this many paths
+CATCH_ALL_SHARE = 0.3  # and at least this share of the paths asked under it give exactly that answer
+
+
+def parent_of(path):
+    """The directory a path sits in ('' for the root): ``/api/docs`` -> ``/api``."""
+    return path.rstrip('/').rsplit('/', 1)[0]
+
+
+def _signature(row):
+    return row['status'], row['length'], urlsplit(row['location'] or '').path, row['title']
+
+
+def drop_catch_all(rows, asked_count):
+    """``(kept, dropped)``: the rows minus the ones that are a directory's catch-all answer (an API that answers 401 to every path under
+    ``/api``, a single-page application that serves its shell for every route): the same status, size, redirect and title for at least
+    ``CATCH_ALL_MIN`` paths and ``CATCH_ALL_SHARE`` of the paths asked in that directory (``asked_count``: {directory: paths asked}). The
+    task's baseline only knows the root's 404."""
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(parent_of(row['path']), _signature(row))].append(row)
+    catch_all = defaultdict(set)  # directory -> the answer signatures it gives to any path under it
+    for (parent, sig), members in groups.items():
+        if len(members) >= CATCH_ALL_MIN and len(members) >= CATCH_ALL_SHARE * max(1, asked_count.get(parent, 0)):
+            catch_all[parent].add(sig)
+
+    def ancestors(path):
+        parent = parent_of(path)
+        while True:
+            yield parent
+            if not parent:
+                return
+            parent = parent_of(parent)
+
+    kept, dropped = [], 0
+    for row in rows:  # a directory's catch-all covers every path below it, however deep (/api/META-INF/MANIFEST.MF under /api)
+        sig = _signature(row)
+        if any(sig in catch_all.get(d, ()) for d in ancestors(row['path'])):
+            dropped += 1
+        else:
+            kept.append(row)
+    return kept, dropped
+
+
 def store(scan, host, rows, now=None):
     """Upsert the paths found on ``host``; returns how many rows were new for the target."""
     from penty_api.models import DiscoveredPath
@@ -238,7 +283,7 @@ def run_for_scan(scan_id, dispatch=None):
     project = scan.domain.project
     hosts, skipped = scan_hosts(scan)
     summary = {'hosts': len(hosts), 'skipped': len(skipped), 'requests_planned': 0, 'levels': 0, 'found': 0, 'new': 0, 'directories': 0,
-               'challenged': 0, 'busy': 0}
+               'catch_all': 0, 'challenged': 0, 'busy': 0}
     left_out = (f'; {len(skipped)} left out (' + ', '.join(f'{n}: {r}' for n, r in list(skipped.items())[:5]) + ')') if skipped else ''
     if not hosts or project is None:
         activity.log('run_check', f'Directory scan of {scan.domain.name}: no web host to ask{left_out}', project=scan.domain.project_id, scan_id=scan.id)
@@ -246,7 +291,9 @@ def run_for_scan(scan_id, dispatch=None):
     roots = {h['name']: _root(project.pk, h['name']) for h in hosts}
     run = dispatch or sentinel_dispatch.dispatch_many
     stopped = set()  # hosts an edge challenged or that answered busy: not asked again in this scan
-    found = {h['name']: {} for h in hosts}  # name -> {path: row}
+    found = {h['name']: {} for h in hosts}  # name -> {path: row}: what answered, minus the catch-all answers known so far
+    answered = {h['name']: {} for h in hosts}  # name -> {path: row}: every answer
+    asked = {h['name']: Counter() for h in hosts}  # name -> {directory: paths asked in it}
     frontier = {h['name']: [''] for h in hosts}  # name -> directory prefixes to ask at this level
     recursed = {h['name']: set() for h in hosts}
     for level in range(setting('PENTY_DIRSCAN_DEPTH')):
@@ -258,7 +305,7 @@ def run_for_scan(scan_id, dispatch=None):
                 continue
             paths = []
             for prefix in frontier[host['name']]:
-                paths += [p for p in paths_under(prefix, level) if p not in found[host['name']]]
+                paths += [p for p in paths_under(prefix, level) if p not in answered[host['name']]]
             per_host.append(chunks_of(list(dict.fromkeys(paths))))
         width = max((len(c) for c in per_host), default=0)
         for ci in range(width):  # interleaved: chunk 1 of every host, then chunk 2 ...
@@ -287,11 +334,13 @@ def run_for_scan(scan_id, dispatch=None):
                     if state in ('challenged', 'busy') and host['name'] not in stopped:
                         stopped.add(host['name'])
                         summary['challenged' if state == 'challenged' else 'busy'] += 1
-                    rows = found_paths(report, roots[host['name']])
-                    if rows:
-                        summary['new'] += store(scan, host, rows)
-                        for row in rows:
-                            found[host['name']][row['path']] = row
+                    for row in found_paths(report, roots[host['name']]):
+                        answered[host['name']][row['path']] = row
+        for hi, host in enumerate(hosts):
+            asked[host['name']].update(parent_of(p) for c in per_host[hi] for p in c)
+            # what counts as found so far (a directory's catch-all only shows once enough of it was asked): the next level's directories
+            kept, _ = drop_catch_all(list(answered[host['name']].values()), asked[host['name']])
+            found[host['name']] = {row['path']: row for row in kept}
         cap = setting('PENTY_DIRSCAN_MAX_RECURSE')
         for host in hosts:
             name = host['name']
@@ -299,10 +348,17 @@ def run_for_scan(scan_id, dispatch=None):
             dirs = [d for d in dirs if d.count('/') == level + 1][:cap]  # the directories this level found, one level deeper each time
             recursed[name].update(dirs)
             frontier[name] = dirs
+    for host in hosts:  # stored once every level is in: a catch-all a deeper level revealed also clears the shallower answers
+        kept, dropped = drop_catch_all(list(answered[host['name']].values()), asked[host['name']])
+        summary['catch_all'] += dropped
+        found[host['name']] = {row['path']: row for row in kept}
+        if kept:
+            summary['new'] += store(scan, host, kept)
     summary['found'] = sum(len(v) for v in found.values())
     summary['directories'] = sum(len(v) for v in recursed.values())
     activity.log('run_check', f'Directory scan of {scan.domain.name}: {len(hosts)} host(s), {summary["levels"]} level(s), '
                  f'{summary["found"]} paths found ({summary["new"]} new, {summary["directories"]} directories asked into)'
+                 + (f', {summary["catch_all"]} catch-all answers dropped' if summary['catch_all'] else '')
                  + (f', {summary["challenged"]} challenged by an edge' if summary['challenged'] else '')
                  + (f', {summary["busy"]} answered busy' if summary['busy'] else '') + left_out,
                  project=project.pk, scan_id=scan.id)

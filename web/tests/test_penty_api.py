@@ -311,8 +311,9 @@ def _fp(status, title='', length=0, location=''):
 
 class FakeSite:
     """A web server for the fake Sentinel: ``pages`` is {path: fingerprint}; every other path answers 404. Records what each task asked."""
-    def __init__(self, pages, catch_all=None):
+    def __init__(self, pages, catch_all=None, under=None):
         self.pages, self.catch_all, self.asked, self.tasks = pages, catch_all, [], []
+        self.under = under or {}  # {directory: fingerprint every other path under it answers}
 
     def dispatch(self, project, kind, chunks, prepare=None, scan=None, labeler=None):
         assert kind == 'subdir_probe'
@@ -324,7 +325,7 @@ class FakeSite:
             answers = []
             for path in target['paths']:
                 self.asked.append((host['name'], path))
-                fp = self.pages.get(path) or self.catch_all
+                fp = self.pages.get(path) or next((f for d, f in self.under.items() if path.startswith(d + '/')), None) or self.catch_all
                 if fp is not None:
                     answers.append({'path': path, 'source': 'curated', 'fingerprint': fp, 'found': None})
             yield index, {'hosts': [{'id': host['id'], 'state': 'done', 'requests': len(target['paths']) + 3,
@@ -429,3 +430,12 @@ class DirectoryScanTests(TestCase):
             summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
         self.assertEqual(summary['hosts'], 1)
         self.assertEqual(len(site.asked), 10)
+
+    def test_a_directory_that_answers_every_path_alike_is_not_a_pool_of_paths(self):
+        scan = self._scan()
+        self._host(scan, 'api.example.com')
+        site = FakeSite({'/api': _fp(301, location='/api/'), '/api/swagger.json': _fp(200, 'Swagger', 4000)}, under={'/api': _fp(401, length=36)})
+        with mock.patch.dict('os.environ', {'PENTY_DIRSCAN_DEPTH': '2'}):
+            summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
+        self.assertEqual(sorted(DiscoveredPath.objects.values_list('path', flat=True)), ['/api', '/api/swagger.json'])
+        self.assertGreater(summary['catch_all'], 100)
