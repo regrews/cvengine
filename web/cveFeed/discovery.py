@@ -944,6 +944,17 @@ def _run_stages(scan_id, found, light_stream=None, targeted_stream=None, port_st
                           fallback={'routes': 0})
     if stopped(scan_id):
         return gone
+    from penty_api import dirscan, stage_gate as penty_gate  # Penty integration (fork): wordlist directory scan, only a Penty profile that has it
+
+    def run_dirscan():
+        try:
+            return dirscan.run_for_scan(scan_id)
+        except resources.ScannerUnavailable as exc:  # no scanner takes it, and it never runs here: the stage waits
+            return _waiting_for_scanner(scan, 'Directory scan', exc, {'hosts': 0})
+    if penty_gate.runs_dirscan(scan_id):
+        _stage(scan, 'Directory scan', 'dir_scan', run_dirscan, fallback={'hosts': 0})
+        if stopped(scan_id):
+            return gone
     from cveFeed import secrets_scan
 
     def run_secrets():  # Kingfisher over the routes just probed and the front pages' own scripts, in a scanner only (docs/SECRETS-PLAN.md 6.1)

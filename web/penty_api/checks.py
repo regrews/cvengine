@@ -42,7 +42,16 @@ CHECKS = {
         'description': 'Certificates, TLS configuration, SPF, DKIM, DMARC and CAA of the scanned target.',
         'stages': ('host_hygiene', 'hygiene'),
     },
+    'dirscan': {
+        'label': 'Directory scan',
+        'description': 'Wordlist content discovery on the web hosts (directories and files that answer), through the Sentinel\'s subdirectory '
+                       'probe. Hosts behind a CDN are skipped. Slow: part of the Deep Scan.',
+        'stages': ('dir_scan',),
+    },
 }
+
+# The families the Full Scan leaves out (slow ones that belong to the Deep Scan).
+DEEP_ONLY = ('dirscan',)
 
 ALWAYS = frozenset({'cve_correlation', 'triage', 'asset_changes'})
 
@@ -54,10 +63,10 @@ SYSTEM_PROFILES = {
                   'description': 'Ports and services of the given hosts, without discovery.'},
     'nuclei': {'name': 'Nuclei Only', 'discovery': DISCOVERY_NONE, 'checks': ['web', 'nuclei'],
                'description': 'Technology fingerprint and vulnerability templates on the given hosts, without discovery.'},
-    'full': {'name': 'Full Scan', 'discovery': 'standard', 'checks': list(CHECKS),
+    'full': {'name': 'Full Scan', 'discovery': 'standard', 'checks': [c for c in CHECKS if c not in DEEP_ONLY],
              'description': 'Discovery and every check.'},
     'deep': {'name': 'Deep Scan', 'discovery': 'deep', 'checks': list(CHECKS),
-             'description': 'Deep discovery (more sources and brute force) and every check. Slow.'},
+             'description': 'Deep discovery (more sources and brute force) and every check, directory scan included. Slow.'},
 }
 
 

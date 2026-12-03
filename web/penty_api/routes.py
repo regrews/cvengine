@@ -60,6 +60,8 @@ ROUTES = [
     ('GET', P + r'scans/(?P<scan_id>\d+)/activity', 'Penty: the stages of a scan', lambda r, c, scan_id, **k: penty.scan_activity(c, int(scan_id))),
     ('GET', P + r'scans/(?P<scan_id>\d+)/hosts', 'Penty: the hosts a scan recorded, with addresses, open ports and technologies (paged)',
      lambda r, c, scan_id, **k: penty.scan_hosts(c, int(scan_id), r.GET)),
+    ('GET', P + r'scans/(?P<scan_id>\d+)/paths', 'Penty: the directories and files the directory scan of a scan found (paged)',
+     lambda r, c, scan_id, **k: penty.scan_paths(c, int(scan_id), r.GET)),
     ('GET', P + r'scans/(?P<scan_id>\d+)/findings', 'Penty: every finding of the hosts a scan covered, in one shape (paged; ?kind=)',
      lambda r, c, scan_id, **k: penty.scan_findings(c, int(scan_id), r.GET)),
     ('POST', P + r'findings/status', 'Penty: set the remediation status of findings; body {items: [{kind, id}], status, note}',

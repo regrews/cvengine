@@ -291,7 +291,7 @@ def ensure_system_profiles():
 # --- scans -----------------------------------------------------------------------------------------------------------------------------
 
 PIPELINE_STAGES = ('nmap_scan', 'rdp_screenshot', 'web_screenshot', 'db_exposure_scan', 'nuclei_light_scan', 'nuclei_netdetect_scan', 'wafw00f',
-                   'route_auth_scan', 'secrets_scan', 'ssh_probe', 'version_probes', 'java_runtime', 'version_sources', 'wpscan', 'node2shell',
+                   'route_auth_scan', 'dir_scan', 'secrets_scan', 'ssh_probe', 'version_probes', 'java_runtime', 'version_sources', 'wpscan', 'node2shell',
                    'cve_correlation', 'nuclei_targeted_scan', 'triage', 'asset_changes')
 
 
@@ -621,6 +621,21 @@ def _route_row(route):
             'heat': None, 'kev': None, 'exploit': None, 'product': None, 'version': None,
             'evidence': {'auth_state': route.auth_state, 'http_status': route.http_status, 'sensitive': sensitive, 'title': route.title},
             'remediation_status': None, 'open': route.retired_at is None, 'first_seen': _iso(route.first_seen)}
+
+
+def _path(row):
+    from cveFeed import slow_web
+    return {'host': row.host, 'scheme': row.scheme, 'port': row.port, 'path': row.path,
+            'url': f'{row.scheme}://{slow_web.authority(row.host, row.port, row.scheme)}{row.path}', 'status': row.status, 'title': row.title,
+            'length': row.length, 'location': row.location, 'server': row.server, 'source': row.source,
+            'first_seen': _iso(row.first_seen), 'last_seen': _iso(row.last_seen)}
+
+
+def scan_paths(ctx, scan_id, params):
+    """The directories and files the directory scan of this scan found answering (``penty_api.dirscan``), by host and path (paged)."""
+    from penty_api.models import DiscoveredPath
+    scan = _scan_row(ctx, scan_id)
+    return _paged(DiscoveredPath.objects.filter(last_scan=scan).order_by('host', 'path'), params, _path)
 
 
 def scan_findings(ctx, scan_id, params):

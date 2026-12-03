@@ -32,3 +32,9 @@ def host_hygiene(scan_id):
     False for a scan Penty did not start: cvENGINE's own scans keep their behaviour (a background sweep of the whole target)."""
     meta = _meta(scan_id)
     return bool(meta) and 'host_hygiene' in (meta['stages'] or [])
+
+
+def runs_dirscan(scan_id):
+    """Whether the scan runs the directory scan: only a Penty scan whose profile has it (cvENGINE's own scans never do)."""
+    meta = _meta(scan_id)
+    return bool(meta) and 'dir_scan' in (meta['stages'] or [])

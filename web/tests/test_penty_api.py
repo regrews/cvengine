@@ -8,10 +8,10 @@ from django.utils import timezone
 from agentapi.auth import create_token
 from cveFeed.models import CVEEntry, CVEMatch, HygieneFinding
 from dashboard.models import Org, OrgMembership, Project, ProjectMembership
-from penty_api import checks, stage_gate
-from penty_api.models import PentyScan, ScanProfile
+from penty_api import checks, dirscan, stage_gate
+from penty_api.models import DiscoveredPath, PentyScan, ScanProfile
 from scanEngine.models import EngineType
-from startScan.models import IpAddress, Port, ScanHistory, Subdomain, Vulnerability
+from startScan.models import IpAddress, Port, ScanHistory, Subdomain, Technology, Vulnerability
 from targetApp.models import Domain
 from tests.test_agentapi import call
 
@@ -301,3 +301,131 @@ class PentyApiTests(TestCase):
         self.assertFalse(out['results'][1]['ok'])
         vuln.refresh_from_db()
         self.assertEqual(vuln.remediation_status, 'false_positive')
+
+
+# --- directory scan ---------------------------------------------------------------------------------------------------------------------------
+
+def _fp(status, title='', length=0, location=''):
+    return {'status': status, 'title': title, 'length': length, 'location': location, 'server': 'nginx'}
+
+
+class FakeSite:
+    """A web server for the fake Sentinel: ``pages`` is {path: fingerprint}; every other path answers 404. Records what each task asked."""
+    def __init__(self, pages, catch_all=None):
+        self.pages, self.catch_all, self.asked, self.tasks = pages, catch_all, [], []
+
+    def dispatch(self, project, kind, chunks, prepare=None, scan=None, labeler=None):
+        assert kind == 'subdir_probe'
+        for index, chunk in enumerate(chunks):
+            target, _ips = prepare(chunk)
+            self.tasks.append(target)
+            assert len(target['paths']) <= 100 and 10 <= target['max_requests'] <= 150 and target['gap'] >= 0.2
+            host = target['hosts'][0]
+            answers = []
+            for path in target['paths']:
+                self.asked.append((host['name'], path))
+                fp = self.pages.get(path) or self.catch_all
+                if fp is not None:
+                    answers.append({'path': path, 'source': 'curated', 'fingerprint': fp, 'found': None})
+            yield index, {'hosts': [{'id': host['id'], 'state': 'done', 'requests': len(target['paths']) + 3,
+                                     'baseline': self.catch_all or _fp(404), 'probed': target['paths'], 'answers': answers}],
+                          'touched': [host['name']], 'refused': []}
+
+
+class DirectoryScanTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        now = timezone.now()
+        cls.org = Org.objects.create(name='CyberWhiz', slug='cyberwhiz')
+        cls.project = Project.objects.create(name='Client A', slug='client-a', insert_date=now, org=cls.org)
+        cls.domain = Domain.objects.create(name='example.com', project=cls.project, insert_date=now, discovery_mode='manual')
+        EngineType.objects.create(engine_name='default', yaml_configuration='x', default_engine=True)
+        cls.admin = User.objects.create_user('penty-service', password='x')
+        OrgMembership.objects.create(user=cls.admin, org=cls.org, role='admin')
+        _, cls.token = create_token(cls.admin, 'penty')
+
+    def _scan(self, checks_=('web', 'dirscan')):
+        scan = ScanHistory.objects.create(domain=self.domain, scan_type=EngineType.objects.first(), start_scan_date=timezone.now(), scan_status=1)
+        PentyScan.objects.create(scan=scan, profile_name='Deep Scan', stages=checks.stages_for(list(checks_)))
+        return scan
+
+    def _host(self, scan, name, techs=()):
+        sub = Subdomain.objects.create(name=name, target_domain=self.domain, scan_history=scan, http_url=f'https://{name}')
+        for tech in techs:
+            sub.technologies.add(Technology.objects.get_or_create(name=tech)[0])
+        return sub
+
+    def test_deep_runs_dirscan_full_does_not(self):
+        self.assertIn('dirscan', checks.SYSTEM_PROFILES['deep']['checks'])
+        self.assertNotIn('dirscan', checks.SYSTEM_PROFILES['full']['checks'])
+        self.assertIn('dirscan', ScanProfile.objects.get(system_key='deep').checks)  # the migration added it to the seeded profile
+        self.assertNotIn('dirscan', ScanProfile.objects.get(system_key='full').checks)
+        self.assertTrue(stage_gate.runs_dirscan(self._scan().id))
+        self.assertFalse(stage_gate.runs_dirscan(self._scan(('web',)).id))
+        plain = ScanHistory.objects.create(domain=self.domain, scan_type=EngineType.objects.first(), start_scan_date=timezone.now(), scan_status=1)
+        self.assertFalse(stage_gate.runs_dirscan(plain.id))  # cvENGINE's own scans never run it
+
+    def test_wordlists_are_split_and_every_path_is_one_the_sentinel_takes(self):
+        dirs, files = dirscan.words(0)
+        self.assertIn('/admin', dirs)
+        self.assertIn('/backup.zip', files)
+        self.assertFalse([d for d in dirs if '.' in d.rsplit('/', 1)[-1]])
+        self.assertTrue(all(dirscan.asked(p) for p in dirs + files))
+        self.assertFalse(dirscan.asked('/.env'))
+        self.assertFalse(dirscan.asked('/' + 'a' * 60))
+        sub_dirs, sub_files = dirscan.words(1)
+        self.assertLessEqual(len(sub_dirs), dirscan.setting('PENTY_DIRSCAN_SUB_DIR_WORDS'))
+        self.assertTrue(dirscan.paths_under('/admin', 1)[0].startswith('/admin/'))
+
+    def test_is_directory(self):
+        row = lambda path, status, location='': {'path': path, 'status': status, 'location': location}  # noqa: E731
+        self.assertTrue(dirscan.is_directory(row('/admin', 301, 'https://example.com/admin/')))
+        self.assertTrue(dirscan.is_directory(row('/uploads', 403)))
+        self.assertTrue(dirscan.is_directory(row('/api', 200)))
+        self.assertFalse(dirscan.is_directory(row('/backup.zip', 200)))
+        self.assertFalse(dirscan.is_directory(row('/login', 302, '/sso/start')))
+        self.assertFalse(dirscan.is_directory(row('/secure', 401)))
+
+    def test_recursive_scan_stores_paths_and_skips_cdn_hosts(self):
+        scan = self._scan()
+        self._host(scan, 'app.example.com', techs=('nginx',))
+        self._host(scan, 'www.example.com', techs=('Cloudflare',))
+        site = FakeSite({'/admin': _fp(301, location='/admin/'), '/backup.zip': _fp(200, length=1234),
+                         '/admin/config.php': _fp(200, 'Config', 10), '/admin/logs': _fp(403)})
+        with mock.patch.dict('os.environ', {'PENTY_DIRSCAN_DEPTH': '3'}):
+            summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
+        self.assertEqual(summary['hosts'], 1)
+        self.assertEqual(summary['skipped'], 1)  # www is behind Cloudflare
+        self.assertFalse([h for h, _ in site.asked if h == 'www.example.com'])
+        stored = {r.path: r for r in DiscoveredPath.objects.filter(domain=self.domain)}
+        self.assertEqual(set(stored), {'/admin', '/backup.zip', '/admin/config.php', '/admin/logs'})
+        self.assertEqual(stored['/backup.zip'].length, 1234)
+        self.assertEqual(stored['/admin/config.php'].last_scan_id, scan.id)
+        asked = {p for _, p in site.asked}
+        self.assertIn('/admin/backup.zip', asked)  # level 2: files under the directory found
+        self.assertIn('/admin/logs/admin', asked)  # level 3: under /admin/logs (403, a directory)
+        self.assertNotIn('/backup.zip/admin', asked)  # a file is never asked into
+        self.assertEqual(summary['levels'], 3)
+        status, page = call(self.token, 'GET', API + f'scans/{scan.id}/paths')
+        self.assertEqual(status, 200)
+        self.assertEqual(page['count'], 4)
+        row = next(r for r in page['results'] if r['path'] == '/admin/config.php')
+        self.assertEqual((row['url'], row['status'], row['title']), ('https://app.example.com/admin/config.php', 200, 'Config'))
+
+    def test_catch_all_answers_are_not_paths(self):
+        scan = self._scan()
+        self._host(scan, 'spa.example.com')
+        site = FakeSite({'/admin': _fp(200, 'Admin panel', 900)}, catch_all=_fp(200, 'My SPA', 5000))
+        with mock.patch.dict('os.environ', {'PENTY_DIRSCAN_DEPTH': '1'}):
+            dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
+        self.assertEqual(list(DiscoveredPath.objects.values_list('path', flat=True)), ['/admin'])
+
+    def test_skip_cdn_can_be_turned_off(self):
+        scan = self._scan()
+        self._host(scan, 'www.example.com', techs=('Cloudflare',))
+        with mock.patch.dict('os.environ', {'PENTY_DIRSCAN_SKIP_CDN': '0', 'PENTY_DIRSCAN_DEPTH': '1', 'PENTY_DIRSCAN_DIR_WORDS': '5',
+                                            'PENTY_DIRSCAN_FILE_WORDS': '5'}):
+            site = FakeSite({})
+            summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
+        self.assertEqual(summary['hosts'], 1)
+        self.assertEqual(len(site.asked), 10)
