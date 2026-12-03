@@ -598,7 +598,9 @@ def _secret_row(secret, occurrence):
             'request': None, 'response': None, 'curl': None, 'heat': None, 'kev': None, 'exploit': None, 'product': None, 'version': None,
             'evidence': {'masked': secret.masked, 'status': secret.status, 'validation': secret.validation_outcome, 'access': access,
                          'occurrences': secret.occurrence_count},
-            'remediation_status': secret.remediation_status, 'open': secret.status not in QUIET_STATUSES and secret.remediation_status != 'false_positive',
+            'remediation_status': ('false_positive' if secret.status == 'false_positive' else
+                                   'accepted_risk' if secret.status in ('accepted', 'public_by_design') else 'open'),
+            'open': secret.status not in QUIET_STATUSES and secret.remediation_status != 'false_positive',
             'first_seen': _iso(secret.first_seen)}
 
 
