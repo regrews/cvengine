@@ -442,6 +442,41 @@ class DirectoryScanTests(TestCase):
         self.assertFalse(dirscan.is_rewrite('/admin', 301, '/admin/'))  # a directory's trailing slash
         self.assertFalse(dirscan.is_rewrite('/old.php', 301, '/new'))  # a real move
 
+    def test_is_case_redirect(self):
+        self.assertTrue(dirscan.is_case_redirect('/Backup', 301, '/backup'))
+        self.assertTrue(dirscan.is_case_redirect('/CGI-BIN', 301, 'https://www.example.com/cgi-bin/'))
+        self.assertFalse(dirscan.is_case_redirect('/backup', 301, '/backup/'))  # a directory's trailing slash
+        self.assertFalse(dirscan.is_case_redirect('/Backup', 200, ''))
+        self.assertFalse(dirscan.is_case_redirect('/Backup', 301, '/login'))  # a real move
+
+    def test_a_server_that_lower_cases_urls_is_not_a_pool(self):
+        scan = self._scan()
+        self._host(scan, 'www.example.com')
+        words = ['/Admin', '/IMG', '/Backup', '/Partners', '/Management']
+        site = FakeSite({**{w: _fp(301, location=w.lower()) for w in words}, '/admin': _fp(200, 'Admin', 900)})
+        with mock.patch.object(dirscan, 'words', lambda level=0: (['/admin', *words], []) if level == 0 else ([], [])):
+            summary = dirscan.run_for_scan(scan.id, dispatch=site.dispatch)
+        stored = set(DiscoveredPath.objects.filter(last_scan=scan).values_list('path', flat=True))
+        self.assertEqual(stored, {'/admin'})
+        self.assertEqual(summary['found'], 1)
+
+    def test_names_of_one_site_are_asked_once(self):
+        scan = self._scan()
+        ip = IpAddress.objects.create(address='198.51.100.7')
+        other_ip = IpAddress.objects.create(address='198.51.100.8')
+        for name in ('example.com', 'mail.example.com', 'webmail.example.com', 'shop.example.com'):
+            self._host(scan, name).ip_addresses.add(other_ip if name == 'shop.example.com' else ip)
+        front = {'status': 200, 'title': 'Welcome', 'length': 5000, 'location': ''}
+        with mock.patch.object(dirscan, '_root', lambda project_id, name: front):
+            hosts, skipped = dirscan.scan_hosts(scan)
+        self.assertEqual([h['name'] for h in hosts], ['example.com', 'shop.example.com'])
+        self.assertEqual(skipped, {'mail.example.com': 'same site as example.com', 'webmail.example.com': 'same site as example.com'})
+        with mock.patch.dict('os.environ', {'PENTY_DIRSCAN_SAME_SITE_ONCE': '0'}), \
+                mock.patch.object(dirscan, '_root', lambda project_id, name: front):
+            self.assertEqual(len(dirscan.scan_hosts(scan)[0]), 4)
+        with mock.patch.object(dirscan, '_root', lambda project_id, name: None):  # front page unknown: never merged
+            self.assertEqual(len(dirscan.scan_hosts(scan)[0]), 4)
+
     def test_clean_url_rewrites_and_health_answers_are_not_a_pool(self):
         scan = self._scan()
         self._host(scan, 'app.example.com')

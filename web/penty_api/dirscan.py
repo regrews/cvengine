@@ -7,7 +7,8 @@ edge answers with a challenge is left alone for the rest of its task. This modul
 
 * the hosts are the scan's own web hosts (``route_auth.web_bases``), minus the excluded, archived or unscannable ones and, unless
   ``PENTY_DIRSCAN_SKIP_CDN=0``, the ones behind a CDN (a CDN flag on the host or an address, or a CDN technology such as Cloudflare): asking a
-  shared edge thousands of paths gets the scanner's address blocked and says nothing about the origin;
+  shared edge thousands of paths gets the scanner's address blocked and says nothing about the origin; names that are one site (same
+  addresses, same front page: shared hosting's ``mail.``/``ftp.``/``webmail.`` aliases) are asked once (``PENTY_DIRSCAN_SAME_SITE_ONCE``);
 * two wordlists, directories (``data/dirscan_dirs.txt``) and files (``data/dirscan_files.txt``), most valuable first. The root is asked the first
   ``PENTY_DIRSCAN_DIR_WORDS`` directories and ``PENTY_DIRSCAN_FILE_WORDS`` files; every directory found (``is_directory``) is asked again, one level
   down, with the first ``PENTY_DIRSCAN_SUB_DIR_WORDS`` / ``PENTY_DIRSCAN_SUB_FILE_WORDS`` of them, down to ``PENTY_DIRSCAN_DEPTH`` levels and at most
@@ -15,7 +16,8 @@ edge answers with a challenge is left alone for the rest of its task. This modul
 * the paths go in chunks of the contract's 100, one host per task, the hosts interleaved, so the tasks of a level run side by side
   (``CVENGINE_STAGE_PARALLEL``) at ``PENTY_DIRSCAN_GAP`` seconds between two requests of a task;
 * an answer counts when its status is one of ``THERE`` and it is not the server's answer to a path nobody serves (the task's baseline, and the
-  host's stored front page): the soft-404 rule of ``subdir_apps.is_catch_all``; nor a clean-URL rewrite (``is_rewrite``: ``/x.html`` -> ``/x``),
+  host's stored front page): the soft-404 rule of ``subdir_apps.is_catch_all``; nor a clean-URL rewrite (``is_rewrite``: ``/x.html`` -> ``/x``), nor a case fix
+  (``is_case_redirect``: ``/Backup`` -> ``/backup``),
   nor a directory's catch-all answer (``drop_catch_all``).
 
 Each path found is a ``DiscoveredPath`` row of the target (one per host, scheme, port and path), refreshed when a later scan sees it again;
@@ -41,8 +43,9 @@ BASELINE_REQUESTS = 3  # the Sentinel's baseline, robots.txt and sitemap.xml
 LEAD_REQUESTS = 10  # the directories robots.txt and sitemap.xml name (the Sentinel's MAX_LEADS)
 MAX_REQUESTS = 150  # the contract's bound per host and task
 THERE = (200, 301, 302, 401, 403)
-DEFAULTS = {'PENTY_DIRSCAN_DIR_WORDS': 3000, 'PENTY_DIRSCAN_FILE_WORDS': 1000, 'PENTY_DIRSCAN_SUB_DIR_WORDS': 500,
-            'PENTY_DIRSCAN_SUB_FILE_WORDS': 300, 'PENTY_DIRSCAN_DEPTH': 2, 'PENTY_DIRSCAN_MAX_RECURSE': 10}
+# Sized after a real run (8 hosts, ~8 hours at 3000/1000/500/300/10): the most valuable words come first, so the tail cost far more than it found.
+DEFAULTS = {'PENTY_DIRSCAN_DIR_WORDS': 2000, 'PENTY_DIRSCAN_FILE_WORDS': 700, 'PENTY_DIRSCAN_SUB_DIR_WORDS': 400,
+            'PENTY_DIRSCAN_SUB_FILE_WORDS': 200, 'PENTY_DIRSCAN_DEPTH': 2, 'PENTY_DIRSCAN_MAX_RECURSE': 6}
 DEFAULT_GAP = 0.5
 DIRECTORY_STATUSES = (200, 403)  # a directory that serves something, or one that exists and refuses a listing
 MIN_PAGE_LENGTH = 256  # a 200 with no title and a smaller body is a status or health answer (/healthz: "ok"), not a directory's page
@@ -71,6 +74,11 @@ def setting(name):
 
 def gap():
     return _env_float('PENTY_DIRSCAN_GAP', DEFAULT_GAP, 0.2, 60.0)
+
+
+def same_site_once():
+    """Ask hosts that are one site (same addresses, same front page) only once; ``PENTY_DIRSCAN_SAME_SITE_ONCE=0`` asks every name."""
+    return str(os.environ.get('PENTY_DIRSCAN_SAME_SITE_ONCE', '1')).strip().lower() not in ('0', 'false', 'no', 'off')
 
 
 def skip_cdn():
@@ -176,7 +184,39 @@ def scan_hosts(scan):
             continue
         parts = urlsplit(bases[0])
         hosts.append({'name': name, 'scheme': parts.scheme, 'port': parts.port or (443 if parts.scheme == 'https' else 80), 'sub': sub})
+    if same_site_once():
+        hosts = _one_per_site(hosts, skipped, project_id, scan.domain.name)
     return hosts, skipped
+
+
+def site_key(sub, root):
+    """What makes two names one site: the same addresses and the same front page (status, title, size, redirect). Shared hosting answers
+    a domain's ``mail.``, ``ftp.``, ``webmail.``, ``pop.`` and ``smtp.`` names with the same site, so its paths would be asked five times.
+    None when either is unknown: such a host is never merged."""
+    ips = frozenset(ip.address for ip in sub.ip_addresses.all() if ip.address)
+    if not ips or root is None:
+        return None
+    return ips, root.get('status'), root.get('title'), root.get('length'), urlsplit(root.get('location') or '').path
+
+
+def _one_per_site(hosts, skipped, project_id, apex):
+    """Keeps one host per site: the apex, then ``www.``, then the first name; the others are left out as 'same site as ...'."""
+    apex = (apex or '').lower().rstrip('.')
+
+    def preference(host):
+        name = host['name']
+        return (0 if name == apex else 1 if name == f'www.{apex}' else 2, name)
+
+    kept, sites = [], {}
+    for host in sorted(hosts, key=preference):
+        key = site_key(host['sub'], _root(project_id, host['name']))
+        if key is not None and key in sites:
+            skipped[host['name']] = f'same site as {sites[key]}'
+            continue
+        if key is not None:
+            sites[key] = host['name']
+        kept.append(host)
+    return kept
 
 
 def _root(project_id, name):
@@ -209,6 +249,16 @@ def is_rewrite(path, status, location):
     return urlsplit(location).path.rstrip('/') == stem
 
 
+def is_case_redirect(path, status, location):
+    """Whether an answer only fixes the case of the path (``/Backup`` -> ``/backup``): a server that lower-cases every URL redirects any
+    capitalised word of the list there, so it says nothing about ``path``; the lower-case word is asked on its own."""
+    if status not in (301, 302, 307, 308) or not location:
+        return False
+    target = urlsplit(location).path.rstrip('/')
+    asked_path = path.rstrip('/')
+    return target != asked_path and target.lower() == asked_path.lower()
+
+
 def found_paths(report, root=None):
     """``[{'path', 'source', 'status', 'title', 'length', 'location', 'server'}]``: the answers of one host's report that are something there,
     not the server's catch-all answer."""
@@ -218,7 +268,8 @@ def found_paths(report, root=None):
     for answer in report.get('answers') or []:
         fp = answer.get('fingerprint') or {}
         status = int(fp.get('status') or 0)
-        if status not in THERE or subdir_apps.is_catch_all(fp, baselines) or is_rewrite(answer['path'], status, fp.get('location')):
+        if (status not in THERE or subdir_apps.is_catch_all(fp, baselines) or is_rewrite(answer['path'], status, fp.get('location'))
+                or is_case_redirect(answer['path'], status, fp.get('location'))):
             continue
         out.append({'path': answer['path'][:500], 'source': (answer.get('source') or '')[:20], 'status': int(fp['status']),
                     'title': (fp.get('title') or '')[:200], 'length': int(fp.get('length') or 0), 'location': (fp.get('location') or '')[:500],
