@@ -35,8 +35,8 @@ ROUTES = [
     ('GET', P + r'nessus', 'Penty: whether Nessus scans can be started (switched on, configured, reachable, policy, queue)',
      lambda r, c, **k: penty.nessus_status(c)),
     ('GET', P + r'nessus-scans', 'Penty: the Nessus scans started with ?external_ref=', lambda r, c, **k: penty.find_nessus_scans(c, r.GET)),
-    ('POST', P + r'nessus-scans', 'Penty: queue one Nessus scan of a target\'s hosts (every stored host when none are named); body {target_id, '
-                                  'hosts?, external_ref?}', lambda r, c, **k: penty.start_nessus_scan(c, _body(r))),
+    ('POST', P + r'nessus-scans', 'Penty: queue one Nessus scan of a target as it is (domain, address, CIDR or range; no inventory needed), or of named '
+                                  'entries inside it; body {target_id, hosts?, external_ref?}', lambda r, c, **k: penty.start_nessus_scan(c, _body(r))),
     ('GET', P + r'nessus-scans/(?P<run_id>\d+)', 'Penty: one Nessus scan with its queue position and progress',
      lambda r, c, run_id, **k: penty.get_nessus_scan(c, int(run_id))),
     ('POST', P + r'nessus-scans/(?P<run_id>\d+)/stop', 'Penty: stop a queued or running Nessus scan',

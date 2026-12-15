@@ -801,7 +801,8 @@ def _nessus_run(run):
         'queue_position': nessus_scan.queue_position(run),
         'partial': bool(run.report_partial or summary.get('partial') or summary.get('stopped_at_budget')),
         'report_available': bool(run.report_gz), 'report_size': run.report_size,
-        'unreachable_since': _iso(run.unreachable_since),
+        'unreachable_since': _iso(run.unreachable_since), 'direct': run.direct,
+        'targets': list((run.hosts or {}).keys()),
     })
     return data
 
@@ -822,29 +823,33 @@ def _nessus_row(ctx, run_id, write=False):
 
 
 def start_nessus_scan(ctx, data):
-    """Queue one Nessus scan of a target's hosts: ``{target_id, hosts?, external_ref?}``. Without hosts every stored host of the target is
-    a candidate; each is vetted like any scanner target and the ones that pass are scanned together. 201 with the run, ``rejected`` and
-    ``merged``; 200 with the run an earlier request with the same ``external_ref`` started; 409 when Nessus is off; 422 when no host passes."""
+    """Queue one Nessus scan of a target as it is: ``{target_id, hosts?, external_ref?}``. No inventory or Recon is needed: the target
+    itself (a domain, an address, a CIDR or a range), or the named entries inside it, go to Nessus, which resolves and discovers by
+    itself. What stays checked per entry: the project's access, the org's exclusions and this server, a bug bounty scope, and public
+    addresses only. 201 with the run, ``rejected`` and ``warnings``; 200 with the run an earlier request with the same
+    ``external_ref`` started; 400 for an entry outside the target; 409 when Nessus is off; 422 when nothing passes."""
     from cveFeed import nessus_scan
     target_id = data.get('target_id')
     if target_id in (None, ''):
         raise ApiError(400, 'missing field(s): target_id')
     domain, project = _domain(ctx, target_id, write=True)
     svc._refuse_excluded(project, domain)
-    names = _clean_hosts(domain, data.get('hosts'))
+    try:
+        entries = nessus_scan.clean_direct_hosts(domain, data.get('hosts'))
+    except ValueError as exc:
+        raise ApiError(400, str(exc), field='hosts') from exc
     ref = str(data.get('external_ref') or '').strip()[:120]
     try:
-        run, created, rejected, merged = nessus_scan.request_batch(project, domain, names or None, user=ctx.user, external_ref=ref)
+        run, created, rejected, warnings = nessus_scan.request_direct(project, domain, entries, user=ctx.user, external_ref=ref)
     except nessus_scan.NothingToScan as exc:
         raise ApiError(422, exc.message, rejected=exc.rejected) from exc
     except nessus_scan.NessusError as exc:
         raise ApiError(409, exc.message) from exc
     if created:
         from cveFeed import activity
-        activity.log('scan', f'Penty started a Nessus scan of {len(run.hosts or {})} host(s) of {domain.name} (run #{run.pk})',
-                     project=project, nessus_run=run.pk)
+        activity.log('scan', f'Penty started a Nessus scan of {", ".join(list(run.hosts)[:4])} (run #{run.pk})', project=project, nessus_run=run.pk)
     run = type(run).objects.select_related('project', 'requested_by').get(pk=run.pk)
-    return {**_nessus_run(run), 'rejected': rejected, 'merged': merged}, 201 if created else 200
+    return {**_nessus_run(run), 'rejected': rejected, 'warnings': warnings}, 201 if created else 200
 
 
 def find_nessus_scans(ctx, params):

@@ -44,7 +44,6 @@ MAX_HOSTS = 200
 MAX_ITEMS_PER_HOST = 5000
 MAX_RESULTS = 5000
 REPORT_KEEP_DAYS = 14  # a raw report Penty has not fetched by then is dropped (the findings stay)
-MAX_BATCH_CANDIDATES = 1000
 
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,7}$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -270,37 +269,140 @@ def request_scan(project, sub, user=None):
 
 
 class NothingToScan(NessusError):
-    """No host of a batch request may be sent to Nessus; ``rejected`` says why for each."""
+    """No entry of a direct request may be sent to Nessus; ``rejected`` says why for each."""
 
     def __init__(self, message, rejected):
         super().__init__(message)
         self.rejected = rejected
 
 
-def target_hosts(project, domain, names=None):
-    """``[(name, row)]``: the newest in-scope stored row of each host of ``domain`` (``names`` given: of those names only; a name with no
-    stored row comes back with ``None``)."""
-    from cveFeed import openvas_scan
-    from startScan.models import Subdomain
-    if names:
-        wanted = list(dict.fromkeys(str(n).strip().lower().rstrip(".") for n in names if str(n).strip()))
-    else:
-        wanted = sorted({n.lower().rstrip(".") for n in Subdomain.objects.filter(target_domain=domain)
-                         .order_by("name").values_list("name", flat=True).distinct()[:MAX_BATCH_CANDIDATES] if n})
+# --- direct scans (Penty "Nessus Scan"): the target as it is, no inventory needed --------------------------------------------------
+
+MAX_DIRECT_ADDRESSES = 4096
+
+
+def _range_bounds(value):
+    from targetApp.target_types import expand_range, range_size
+    if range_size(value) > MAX_DIRECT_ADDRESSES:
+        raise ValueError(f"{value} holds more than {MAX_DIRECT_ADDRESSES} addresses")
+    addresses = expand_range(value)
+    if not addresses:
+        raise ValueError(f"{value} is not a valid address range")
+    return ipaddress.ip_address(addresses[0]), ipaddress.ip_address(addresses[-1])
+
+
+def _networks(value):
+    """The networks an address, CIDR or range entry covers."""
+    from targetApp.target_types import CIDR, IP, RANGE, classify_target
+    kind = classify_target(value)
+    if kind == IP:
+        return [ipaddress.ip_network(value)]
+    if kind == CIDR:
+        return [ipaddress.ip_network(value, strict=False)]
+    if kind == RANGE:
+        first, last = _range_bounds(value)
+        return list(ipaddress.summarize_address_range(first, last))
+    return []
+
+
+def clean_direct_hosts(domain, hosts):
+    """The entries of a direct request, each inside the target: host names under a domain target; addresses, CIDRs or ranges inside an
+    address, CIDR or range target. None/empty: the target itself. Raises ``ValueError`` for an entry that is not the target's."""
+    from targetApp.target_types import DOMAIN, classify_target
+    if hosts in (None, "", []):
+        return [domain.name.strip().lower().rstrip(".")]
+    if isinstance(hosts, str):
+        hosts = re.split(r"[\s,]+", hosts)
+    if not isinstance(hosts, (list, tuple)):
+        raise ValueError("hosts must be a list")
+    target_kind = classify_target(domain.name)
+    target_nets = _networks(domain.name) if target_kind != DOMAIN else []
     out = []
-    for name in wanted[:MAX_BATCH_CANDIDATES]:
-        row = openvas_scan._latest_row(project.pk, name, scoped=True)
-        if row is not None and row.target_domain_id != domain.pk:
-            row = Subdomain.objects.filter(target_domain=domain, name=name).select_related("target_domain").order_by("-scan_history_id", "-id").first()
-        out.append((name, row))
+    for raw in hosts:
+        entry = str(raw or "").strip().lower().rstrip(".")
+        if not entry:
+            continue
+        kind = classify_target(entry)
+        if kind is None:
+            raise ValueError(f"{entry} is not a host name, address, CIDR or range")
+        if kind == DOMAIN:
+            if target_kind != DOMAIN or not domain.includes_host(entry):
+                raise ValueError(f"{entry} is not {domain.name} or under it")
+        else:
+            nets = _networks(entry)
+            if target_kind == DOMAIN or not nets or not all(any(n.version == t.version and n.subnet_of(t) for t in target_nets) for n in nets):
+                raise ValueError(f"{entry} is not inside {domain.name}")
+        if entry not in out:
+            out.append(entry)
+    if len(out) > MAX_HOSTS:
+        raise ValueError(f"at most {MAX_HOSTS} entries per Nessus scan")
     return out
 
 
-def request_batch(project, domain, names=None, user=None, external_ref=""):
-    """Queue one Nessus scan of several hosts of one target (every stored host when ``names`` is empty) for Penty. Each host goes
-    through the same vetting as a single-host request; the ones that pass become one run, the others come back in ``rejected``.
-    Returns ``(run, created, rejected, merged)``; ``merged`` lists hosts that share an address with an accepted one (scanned with it).
-    The same ``external_ref`` answers the run it already started. Raises ``NothingToScan`` when no host passes."""
+def _resolve(name):
+    """Every address ``name`` resolves to now (empty when it does not resolve)."""
+    import socket
+    try:
+        return sorted({info[4][0] for info in socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)})
+    except (socket.gaierror, UnicodeError, OSError):
+        return []
+
+
+def _addresses_of(value):
+    """The addresses an address, CIDR or range entry covers (``ValueError`` past ``MAX_DIRECT_ADDRESSES``)."""
+    out = []
+    for net in _networks(value):
+        if len(out) + net.num_addresses > MAX_DIRECT_ADDRESSES:
+            raise ValueError(f"{value} holds more than {MAX_DIRECT_ADDRESSES} addresses")
+        out += [str(a) for a in net]
+    return out
+
+
+def _vet_direct(project, value, banned):
+    """``(addresses, warnings)`` for one entry of a direct request, or ``NessusError`` saying why it is refused. What stays checked: the
+    org's exclusions and this server (``banned``, address-aware), a bug bounty scope, and that every address is a public unicast one
+    (never loopback, link-local or cloud metadata, a private, CGNAT, Docker or documentation network). A name is resolved now and judged
+    by every address it has; a shared CDN or platform address is a warning, not a refusal."""
+    from cveFeed.bounty_gate import Gate
+    from cveFeed.exclusions import normalize
+    from targetApp.target_types import DOMAIN, classify_target, is_public_address
+    kind = classify_target(value)
+    if kind is None:
+        raise NessusError("not a host name, address, CIDR or range")
+    if normalize(value) in banned:
+        raise NessusError("excluded from scanning (the organization's exclusions or this cvENGINE server)")
+    warnings = []
+    if kind == DOMAIN:
+        why = Gate().refusal(project.pk, value, unattended=False)
+        if why:
+            raise NessusError(f"not scanned: {why}")
+        addresses = _resolve(value)
+        if not addresses:
+            raise NessusError("does not resolve in DNS")
+        shared = [a for a in addresses if _shared_address(a)]
+        if shared:
+            warnings.append(f"resolves to a shared CDN or platform address ({', '.join(shared[:3])}): Nessus scans the provider's edge, "
+                            "not the origin server")
+    else:
+        try:
+            addresses = _addresses_of(value)
+        except ValueError as exc:
+            raise NessusError(str(exc)) from exc
+    for address in addresses:
+        if not is_public_address(address):
+            raise NessusError(f"{'resolves to ' if kind == DOMAIN else ''}{address}, not a public address: this server scans the internet "
+                              "only (use a local Nessus and import the .nessus file for internal networks)")
+        if normalize(address) in banned:
+            raise NessusError(f"{'resolves to ' if kind == DOMAIN else ''}{address}, which is excluded from scanning or is this server")
+    return addresses, warnings
+
+
+def request_direct(project, domain, entries, user=None, external_ref=""):
+    """Queue one Nessus scan of ``entries`` (from ``clean_direct_hosts``) exactly as given: no inventory and no Recon needed, Nessus
+    resolves and discovers by itself. Each entry is vetted by ``_vet_direct``; the ones that pass become one run.
+    Returns ``(run, created, rejected, warnings)``. The same ``external_ref`` answers the run it already started. Raises
+    ``NothingToScan`` when no entry passes."""
+    from cveFeed.exclusions import excluded_names
     from cveFeed.models import NessusRun
     ref = clean(external_ref, 120)
     if ref:
@@ -308,30 +410,44 @@ def request_batch(project, domain, names=None, user=None, external_ref=""):
         if previous is not None:
             return previous, False, [], []
     row = _usable_settings()
-    accepted, rejected, merged = {}, [], []
-    for name, sub in target_hosts(project, domain, names):
-        if sub is None:
-            rejected.append({"host": name, "reason": "not in the inventory yet: run a Recon scan of the target first"})
-            continue
+    banned = excluded_names(project.pk)
+    accepted, rejected, warnings, total = {}, [], [], 0
+    for entry in entries:
         try:
-            address, host = _vet(project, sub)
+            addresses, notes = _vet_direct(project, entry, banned)
         except NessusError as exc:
-            rejected.append({"host": name, "reason": exc.message})
+            rejected.append({"host": entry, "reason": exc.message})
             continue
-        same = next((a for a in accepted if _same_address(a, address)), None)
-        if same is not None:
-            merged.append({"host": host, "with": accepted[same]})
+        if total + len(addresses) > MAX_DIRECT_ADDRESSES:
+            rejected.append({"host": entry, "reason": f"more than {MAX_DIRECT_ADDRESSES} addresses in one Nessus scan; start another for the rest"})
             continue
-        if len(accepted) >= MAX_HOSTS:
-            rejected.append({"host": host, "reason": f"more than {MAX_HOSTS} hosts in one Nessus scan; start another scan for the rest"})
-            continue
-        accepted[address] = host
+        total += len(addresses)
+        accepted[entry] = entry
+        warnings += [{"host": entry, "warning": note} for note in notes]
     if not accepted:
-        raise NothingToScan("no host of this target may be scanned with Nessus right now", rejected)
+        raise NothingToScan("nothing in this request may be scanned with Nessus", rejected)
     run = NessusRun.objects.create(project=project, target=domain, status="queued", hosts=accepted, scan_name=_scan_name(row, project),
-                                   requested_by=user, external_ref=ref)
+                                   requested_by=user, external_ref=ref, direct=True)
     _enqueue_tick(run)
-    return run, True, rejected, merged
+    return run, True, rejected, warnings
+
+
+def _direct_pair(run, report_host):
+    """For a direct run: the ``(address, inventory host)`` a ReportHost's findings are stored under in cvENGINE, or None when the
+    inventory does not know it (Penty still gets everything from the raw report)."""
+    from cveFeed import openvas_scan
+    name = str(report_host).strip().lower().rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        if openvas_scan._latest_row(run.project_id, name) is not None:
+            return name, name
+        return None
+    names = openvas_scan._same_machine(run.project_id, name)
+    if not names:
+        return None
+    asked = [n for n in names if n in {str(k).lower() for k in (run.hosts or {})}]  # a name the run was given wins over its neighbours
+    return name, (asked or names)[0]
 
 
 def queue_position(run):
@@ -631,7 +747,7 @@ def import_report(run, xml_bytes, partial=False):
     names = []
     matched_any = False
     for report_host, items in parsed.items():
-        pair = _match_host(run, report_host)
+        pair = _direct_pair(run, report_host) if run.direct else _match_host(run, report_host)
         if pair is None:
             summary["not_in_batch"] = summary.get("not_in_batch", 0) + len(items)
             continue
@@ -651,10 +767,11 @@ def import_report(run, xml_bytes, partial=False):
         summary["resolved"] += resolved
         names.append(host)
         names += [n for n in openvas_scan._same_machine(run.project_id, address) if n not in names]
-    if not matched_any:
+    if not matched_any and not run.direct:
         raise ValueError("Nessus report named no host of this run")
     summary["inconclusive"] = not summary.get("hosts_scanned")
-    ledger.record(SERVICE if summary["hosts_scanned"] else "nessus-failed", names, run.project_id)
+    if names or not run.direct:
+        ledger.record(SERVICE if summary["hosts_scanned"] else "nessus-failed", names, run.project_id)
     return summary
 
 

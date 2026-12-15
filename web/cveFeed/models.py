@@ -2828,6 +2828,8 @@ class NessusRun(models.Model):
     report_partial = models.BooleanField(default=False)
     # Set while Nessus cannot be reached (connection refused or timed out, e.g. nessusd restarting): the run waits instead of failing.
     unreachable_since = models.DateTimeField(null=True, blank=True)
+    # Penty "Nessus Scan": ``hosts`` holds the entries exactly as Nessus was given them (names, addresses, CIDRs, ranges); no inventory needed.
+    direct = models.BooleanField(default=False)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["status"], condition=models.Q(status="running"), name="uniq_nessusrun_one_running")]

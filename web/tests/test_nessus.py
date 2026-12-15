@@ -499,20 +499,27 @@ def _tls_broken(row):
 
 
 class PentyNessusApiTests(Fixture, TestCase):
-    """Penty (fork): /api/v1/penty/nessus* - one Nessus run for many hosts of a target, the kept raw report, and an unreachable Nessus."""
+    """Penty (fork): /api/v1/penty/nessus* - a direct Nessus scan of a target as it is (no inventory), the kept raw report, and an
+    unreachable Nessus."""
     API = "/api/v1/penty/"
+    DNS = {"rt.test": ["93.184.216.5"], "www.rt.test": ["93.184.216.5"], "intra.rt.test": ["10.0.0.5"], "gone.rt.test": [],
+           "meta.rt.test": ["169.254.169.254"]}
 
     def setUp(self):
         super().setUp()
         from agentapi.auth import create_token
         self.scan(names=("api.rt.test",), ip="93.184.216.5")   # same machine as www.rt.test
-        self.scan(names=("intra.rt.test",), ip="10.0.0.5")     # never sent to Nessus
         _, self.token = create_token(self.root, "penty")
         stranger = User.objects.create_user("stranger", password="x")
         _, self.stranger = create_token(stranger, "stranger")
-        patcher = mock.patch("cveFeed.tasks.nessus_tick.apply_async")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for target, name in ((mock.patch("cveFeed.tasks.nessus_tick.apply_async"), None),
+                             (mock.patch.object(nessus_scan, "_resolve", side_effect=lambda n: self.DNS.get(n, [])), None)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def target(self, name):
+        from targetApp.models import Domain
+        return Domain.objects.create(name=name, project=self.project, insert_date=timezone.now())
 
     def post(self, body, token=None):
         from tests.test_agentapi import call
@@ -522,13 +529,10 @@ class PentyNessusApiTests(Fixture, TestCase):
         from tests.test_agentapi import call
         return call(token or self.token, "GET", self.API + path)
 
-    def test_every_host_of_the_target_one_run_with_rejected_and_merged_and_the_same_ref_answers_it(self):
+    def test_the_target_itself_goes_to_nessus_without_any_inventory_and_the_same_ref_answers_it(self):
         status, data = self.post({"target_id": self.domain.id, "external_ref": "penty-run-1"})
         self.assertEqual(status, 201, data)
-        self.assertEqual(data["addresses"], ["93.184.216.5"])
-        self.assertEqual(data["hosts"], ["api.rt.test"])
-        self.assertEqual(data["merged"], [{"host": "www.rt.test", "with": "api.rt.test"}])
-        self.assertEqual([r["host"] for r in data["rejected"]], ["intra.rt.test"])
+        self.assertEqual((data["targets"], data["direct"], data["rejected"], data["warnings"]), (["rt.test"], True, [], []))
         self.assertEqual((data["status"], data["queue_position"], data["target_id"], data["external_ref"]), ("queued", 1, self.domain.id, "penty-run-1"))
         self.assertFalse(data["report_available"])
         again_status, again = self.post({"target_id": self.domain.id, "external_ref": "penty-run-1"})
@@ -540,19 +544,44 @@ class PentyNessusApiTests(Fixture, TestCase):
         status, one = self.get(f"nessus-scans/{data['id']}")
         self.assertEqual((status, one["id"]), (200, data["id"]))
 
-    def test_named_hosts_unknown_ones_and_outside_the_target(self):
-        status, data = self.post({"target_id": self.domain.id, "hosts": ["www.rt.test", "new.rt.test"]})
+    def test_named_hosts_are_judged_by_what_they_resolve_to_now(self):
+        status, data = self.post({"target_id": self.domain.id, "hosts": ["www.rt.test", "intra.rt.test", "gone.rt.test", "meta.rt.test"]})
         self.assertEqual(status, 201, data)
-        self.assertEqual(data["hosts"], ["www.rt.test"])
-        self.assertIn("run a Recon scan", data["rejected"][0]["reason"])
-        self.assertEqual(self.post({"target_id": self.domain.id, "hosts": ["other.example"]})[0], 400)
+        self.assertEqual(data["targets"], ["www.rt.test"])
+        reasons = {r["host"]: r["reason"] for r in data["rejected"]}
+        self.assertIn("10.0.0.5, not a public address", reasons["intra.rt.test"])
+        self.assertIn("169.254.169.254, not a public address", reasons["meta.rt.test"])
+        self.assertEqual(reasons["gone.rt.test"], "does not resolve in DNS")
+        for hosts in (["other.example"], ["93.184.216.5"], ["not a host!"]):
+            self.assertEqual(self.post({"target_id": self.domain.id, "hosts": hosts})[0], 400, hosts)
         self.assertEqual(self.post({})[0], 400)
 
-    def test_nothing_that_may_be_scanned_is_a_422_with_the_reasons(self):
-        status, data = self.post({"target_id": self.domain.id, "hosts": ["intra.rt.test"]})
+    def test_address_cidr_and_range_targets(self):
+        cidr = self.target("93.184.216.0/28")
+        status, data = self.post({"target_id": cidr.id})
+        self.assertEqual((status, data["targets"]), (201, ["93.184.216.0/28"]))
+        status, data = self.post({"target_id": cidr.id, "hosts": ["93.184.216.3", "93.184.216.4-6"]})
+        self.assertEqual((status, data["targets"]), (201, ["93.184.216.3", "93.184.216.4-6"]))
+        self.assertEqual(self.post({"target_id": cidr.id, "hosts": ["93.184.217.1"]})[0], 400)
+        self.assertEqual(self.post({"target_id": cidr.id, "hosts": ["www.rt.test"]})[0], 400)
+        for name, reason in (("10.0.0.0/30", "not a public address"), ("169.254.169.254", "not a public address"),
+                             ("93.0.0.0/16", "more than 4096 addresses")):
+            status, data = self.post({"target_id": self.target(name).id})
+            self.assertEqual(status, 422, name)
+            self.assertIn(reason, data["rejected"][0]["reason"], name)
+
+    def test_excluded_hosts_are_refused_and_a_cdn_address_is_only_a_warning(self):
+        from cveFeed.models import HostExclusion
+        HostExclusion.objects.create(org=self.project.org, host="www.rt.test")
+        from django.core.cache import cache
+        cache.clear()
+        status, data = self.post({"target_id": self.domain.id, "hosts": ["www.rt.test"]})
         self.assertEqual(status, 422, data)
-        self.assertEqual(data["rejected"][0]["host"], "intra.rt.test")
-        self.assertFalse(NessusRun.objects.exists())
+        self.assertIn("excluded", data["rejected"][0]["reason"])
+        with mock.patch.object(nessus_scan, "_shared_address", return_value=True):
+            status, data = self.post({"target_id": self.domain.id})
+        self.assertEqual(status, 201, data)
+        self.assertIn("shared CDN or platform address", data["warnings"][0]["warning"])
 
     def test_switched_off_is_a_409_and_the_status_says_so(self):
         self.settings.enabled = False
@@ -570,9 +599,10 @@ class PentyNessusApiTests(Fixture, TestCase):
             self.assertEqual(self.get(path, token=self.stranger)[0], 404, path)
         self.assertEqual(self.get("nessus-scans?external_ref=x", token=self.stranger)[1]["count"], 0)
 
-    def test_the_raw_report_is_kept_and_downloaded_and_old_ones_are_dropped(self):
+    def test_the_raw_report_is_kept_and_downloaded_and_findings_land_on_the_named_host(self):
         from datetime import timedelta
         from django.test import Client
+        from startScan.models import Vulnerability
         _status, data = self.post({"target_id": self.domain.id, "hosts": ["www.rt.test"], "external_ref": "rep"})
         self.assertEqual(self.get(f"nessus-scans/{data['id']}/report")[0], 404)
         xml = xml_report("93.184.216.5", [HARD_ITEM, SOFT_ITEM])
@@ -582,15 +612,29 @@ class PentyNessusApiTests(Fixture, TestCase):
             nessus_scan.tick()
         status, one = self.get(f"nessus-scans/{data['id']}")
         self.assertEqual((one["status"], one["report_available"], one["partial"], one["report_size"]), ("done", True, False, len(xml)))
+        self.assertEqual(one["summary"]["hosts_scanned"], 1)
+        self.assertTrue(Vulnerability.objects.filter(source="nessus", subdomain__name="www.rt.test").exists())
+        self.assertFalse(Vulnerability.objects.filter(source="nessus", subdomain__name="api.rt.test").exists())
         response = Client().get(self.API + f"nessus-scans/{data['id']}/report", HTTP_AUTHORIZATION=f"Bearer {self.token}")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, xml)
         self.assertEqual(response["X-Penty-Partial"], "0")
-        run = NessusRun.objects.get(pk=data["id"])
         self.assertEqual(nessus_scan.drop_old_reports(), 0)
-        NessusRun.objects.filter(pk=run.pk).update(finished_at=timezone.now() - timedelta(days=15))
+        NessusRun.objects.filter(pk=data["id"]).update(finished_at=timezone.now() - timedelta(days=15))
         self.assertEqual(nessus_scan.drop_old_reports(), 1)
         self.assertFalse(self.get(f"nessus-scans/{data['id']}")[1]["report_available"])
+
+    def test_a_report_of_hosts_the_inventory_does_not_know_still_finishes_and_is_kept(self):
+        cidr = self.target("93.184.216.0/28")
+        _status, data = self.post({"target_id": cidr.id})
+        xml = xml_report("93.184.216.9", [HARD_ITEM])
+        with mock.patch.object(nessus_scan, "_client", return_value=FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})):
+            nessus_scan.tick()
+        with mock.patch.object(nessus_scan, "_client", return_value=FakeClient(xml=xml)):
+            nessus_scan.tick()
+        status, one = self.get(f"nessus-scans/{data['id']}")
+        self.assertEqual((one["status"], one["report_available"], one["summary"]["hosts_scanned"], one["summary"]["inconclusive"]),
+                         ("done", True, 0, True))
 
     def test_stop_from_penty(self):
         from tests.test_agentapi import call
