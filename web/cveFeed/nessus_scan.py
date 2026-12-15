@@ -339,6 +339,12 @@ def clean_direct_hosts(domain, hosts):
     return out
 
 
+def _shared_address(address):
+    """Whether ``address`` is a CDN edge or a platform other customers share."""
+    from cveFeed import openvas_scan
+    return openvas_scan._shared_address(address)
+
+
 def _resolve(name):
     """Every address ``name`` resolves to now (empty when it does not resolve)."""
     import socket
