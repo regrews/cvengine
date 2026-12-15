@@ -2820,6 +2820,14 @@ class NessusRun(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    # Penty (fork): a run Penty asked for names its target and its own reference; the raw .nessus report is kept (gzip) for Penty to fetch.
+    external_ref = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    target = models.ForeignKey("targetApp.Domain", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    report_gz = models.BinaryField(null=True, blank=True)
+    report_size = models.BigIntegerField(default=0)  # size of the uncompressed report
+    report_partial = models.BooleanField(default=False)
+    # Set while Nessus cannot be reached (connection refused or timed out, e.g. nessusd restarting): the run waits instead of failing.
+    unreachable_since = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["status"], condition=models.Q(status="running"), name="uniq_nessusrun_one_running")]

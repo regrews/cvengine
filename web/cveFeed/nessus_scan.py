@@ -11,6 +11,7 @@ The request is queued in ``NessusRun`` and a small beat-driven task (``nessus_ti
 Only one Nessus scan runs at a time (a unique constraint on ``NessusRun``), which fits a Nessus Professional license. Nothing here
 marks a host scanned or closes an earlier finding when the report is partial or the run failed.
 """
+import gzip
 import ipaddress
 import logging
 import re
@@ -18,6 +19,7 @@ import time
 from datetime import timedelta
 from xml.etree import ElementTree as ET
 
+import requests
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
@@ -41,6 +43,8 @@ MAX_XML_BYTES = 96 * 1024 * 1024  # a report larger than this is not a report we
 MAX_HOSTS = 200
 MAX_ITEMS_PER_HOST = 5000
 MAX_RESULTS = 5000
+REPORT_KEEP_DAYS = 14  # a raw report Penty has not fetched by then is dropped (the findings stay)
+MAX_BATCH_CANDIDATES = 1000
 
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,7}$")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -75,6 +79,41 @@ def _same_address(a, b):
         return ipaddress.ip_address(str(a).strip()) == ipaddress.ip_address(str(b).strip())
     except ValueError:
         return str(a).strip().lower() == str(b).strip().lower()
+
+
+def unreachable(exc):
+    """True for a Nessus that could not be reached at all (connection refused, reset or timed out): nessusd restarting or the host
+    rebooting. A TLS failure, a refused login or a Nessus error answer is not that: those need a person and fail the run."""
+    if not isinstance(exc, NessusError) or exc.status is not None:
+        return False
+    cause = exc.__cause__
+    if isinstance(cause, requests.exceptions.SSLError):
+        return False
+    return isinstance(cause, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+
+
+def keep_report(run, xml_bytes, partial=False):
+    """Store the raw .nessus report on the run (gzip) before it is imported, so Penty can fetch exactly what Nessus produced."""
+    if not isinstance(xml_bytes, (bytes, bytearray)) or not xml_bytes or len(xml_bytes) > MAX_XML_BYTES:
+        return
+    run.report_gz = gzip.compress(bytes(xml_bytes), compresslevel=6)
+    run.report_size = len(xml_bytes)
+    run.report_partial = bool(partial)
+    run.save(update_fields=["report_gz", "report_size", "report_partial"])
+
+
+def report_bytes(run):
+    """The stored raw report of ``run`` (uncompressed), or None."""
+    data = run.report_gz
+    if not data:
+        return None
+    return gzip.decompress(bytes(data))
+
+
+def drop_old_reports(now=None):
+    from cveFeed.models import NessusRun
+    cutoff = (now or timezone.now()) - timedelta(days=REPORT_KEEP_DAYS)
+    return NessusRun.objects.filter(report_gz__isnull=False, finished_at__lt=cutoff).update(report_gz=None)
 
 
 def _client(row):
@@ -187,15 +226,36 @@ def _vet(project, sub):
     return address, host
 
 
-def request_scan(project, sub, user=None):
-    """Queue one on-demand Nessus scan for one stored host. Returns ``(run, created)``. Raises ``NessusError`` when the host or the
-    integration cannot be used right now."""
-    from cveFeed.models import NessusRun
+def _usable_settings():
     row = settings()
     if not row.enabled:
         raise NessusError("Nessus is not switched on: an App Admin configures it under Administration > Nessus")
     if not (row.base_url and row.username and row.password):
         raise NessusError("Nessus connection settings are incomplete: an App Admin configures them under Administration > Nessus")
+    return row
+
+
+def _scan_name(row, project):
+    template = row.scan_name_template or "cvENGINE - {project}"
+    try:
+        return template.format(project=project.name, slug=project.slug)[:200]
+    except (KeyError, IndexError, ValueError):
+        return f"cvENGINE - {project.name}"[:200]
+
+
+def _enqueue_tick(run):
+    try:
+        from cveFeed.tasks import nessus_tick
+        nessus_tick.apply_async(queue=QUEUE)
+    except Exception:  # noqa: BLE001 - the periodic tick still picks it up
+        logger.warning("could not enqueue nessus_tick; the beat sweep will pick up run %s", run.pk, exc_info=True)
+
+
+def request_scan(project, sub, user=None):
+    """Queue one on-demand Nessus scan for one stored host. Returns ``(run, created)``. Raises ``NessusError`` when the host or the
+    integration cannot be used right now."""
+    from cveFeed.models import NessusRun
+    row = _usable_settings()
     address, host = _vet(project, sub)
     existing = None
     for candidate in NessusRun.objects.filter(project=project, status__in=("queued", "running")).order_by("id")[:50]:
@@ -204,18 +264,82 @@ def request_scan(project, sub, user=None):
             break
     if existing is not None:
         return existing, False
-    template = row.scan_name_template or "cvENGINE - {project}"
-    try:
-        name = template.format(project=project.name, slug=project.slug)[:200]
-    except (KeyError, IndexError, ValueError):
-        name = f"cvENGINE - {project.name}"[:200]
-    run = NessusRun.objects.create(project=project, status="queued", hosts={address: host}, scan_name=name, requested_by=user)
-    try:
-        from cveFeed.tasks import nessus_tick
-        nessus_tick.apply_async(queue=QUEUE)
-    except Exception:  # noqa: BLE001 - the periodic tick still picks it up
-        logger.warning("could not enqueue nessus_tick; the beat sweep will pick up run %s", run.pk, exc_info=True)
+    run = NessusRun.objects.create(project=project, status="queued", hosts={address: host}, scan_name=_scan_name(row, project), requested_by=user)
+    _enqueue_tick(run)
     return run, True
+
+
+class NothingToScan(NessusError):
+    """No host of a batch request may be sent to Nessus; ``rejected`` says why for each."""
+
+    def __init__(self, message, rejected):
+        super().__init__(message)
+        self.rejected = rejected
+
+
+def target_hosts(project, domain, names=None):
+    """``[(name, row)]``: the newest in-scope stored row of each host of ``domain`` (``names`` given: of those names only; a name with no
+    stored row comes back with ``None``)."""
+    from cveFeed import openvas_scan
+    from startScan.models import Subdomain
+    if names:
+        wanted = list(dict.fromkeys(str(n).strip().lower().rstrip(".") for n in names if str(n).strip()))
+    else:
+        wanted = sorted({n.lower().rstrip(".") for n in Subdomain.objects.filter(target_domain=domain)
+                         .order_by("name").values_list("name", flat=True).distinct()[:MAX_BATCH_CANDIDATES] if n})
+    out = []
+    for name in wanted[:MAX_BATCH_CANDIDATES]:
+        row = openvas_scan._latest_row(project.pk, name, scoped=True)
+        if row is not None and row.target_domain_id != domain.pk:
+            row = Subdomain.objects.filter(target_domain=domain, name=name).select_related("target_domain").order_by("-scan_history_id", "-id").first()
+        out.append((name, row))
+    return out
+
+
+def request_batch(project, domain, names=None, user=None, external_ref=""):
+    """Queue one Nessus scan of several hosts of one target (every stored host when ``names`` is empty) for Penty. Each host goes
+    through the same vetting as a single-host request; the ones that pass become one run, the others come back in ``rejected``.
+    Returns ``(run, created, rejected, merged)``; ``merged`` lists hosts that share an address with an accepted one (scanned with it).
+    The same ``external_ref`` answers the run it already started. Raises ``NothingToScan`` when no host passes."""
+    from cveFeed.models import NessusRun
+    ref = clean(external_ref, 120)
+    if ref:
+        previous = NessusRun.objects.filter(project=project, external_ref=ref).order_by("-id").first()
+        if previous is not None:
+            return previous, False, [], []
+    row = _usable_settings()
+    accepted, rejected, merged = {}, [], []
+    for name, sub in target_hosts(project, domain, names):
+        if sub is None:
+            rejected.append({"host": name, "reason": "not in the inventory yet: run a Recon scan of the target first"})
+            continue
+        try:
+            address, host = _vet(project, sub)
+        except NessusError as exc:
+            rejected.append({"host": name, "reason": exc.message})
+            continue
+        same = next((a for a in accepted if _same_address(a, address)), None)
+        if same is not None:
+            merged.append({"host": host, "with": accepted[same]})
+            continue
+        if len(accepted) >= MAX_HOSTS:
+            rejected.append({"host": host, "reason": f"more than {MAX_HOSTS} hosts in one Nessus scan; start another scan for the rest"})
+            continue
+        accepted[address] = host
+    if not accepted:
+        raise NothingToScan("no host of this target may be scanned with Nessus right now", rejected)
+    run = NessusRun.objects.create(project=project, target=domain, status="queued", hosts=accepted, scan_name=_scan_name(row, project),
+                                   requested_by=user, external_ref=ref)
+    _enqueue_tick(run)
+    return run, True, rejected, merged
+
+
+def queue_position(run):
+    """1 for the next queued run, 2 for the one after it...; 0 when ``run`` is not queued."""
+    from cveFeed.models import NessusRun
+    if run.status != "queued":
+        return 0
+    return NessusRun.objects.filter(status="queued", id__lt=run.pk).count() + 1
 
 
 def latest_for_host(project, host):
@@ -541,6 +665,9 @@ def _process_running(run, row):
     keep_remote = True
     try:
         status = client.scan_status(run.nessus_scan_id)
+        if run.unreachable_since is not None:
+            run.unreachable_since = None
+            run.save(update_fields=["unreachable_since"])
         run.nessus_status = status["status"] or run.nessus_status
         run.progress = status["progress"]
         run.save(update_fields=["nessus_status", "progress"])
@@ -548,6 +675,7 @@ def _process_running(run, row):
             keep_remote = False
             try:
                 xml = client.export_nessus(run.nessus_scan_id)
+                keep_report(run, xml)
                 summary = import_report(run, xml)
             except Exception as exc:  # noqa: BLE001
                 finish(run, "failed", f"the Nessus report could not be imported ({type(exc).__name__}: {clean(exc, 160)})")
@@ -567,6 +695,7 @@ def _process_running(run, row):
                 pass
             try:
                 xml = client.export_nessus(run.nessus_scan_id, wait_seconds=30)
+                keep_report(run, xml, partial=True)
                 summary = import_report(run, xml, partial=True)
                 summary["stopped_at_budget"] = True
                 finish(run, "done", "stopped at its time budget; the results found so far were kept", summary=summary)
@@ -579,7 +708,10 @@ def _process_running(run, row):
 
 
 def _start_queued(run, row):
-    client = _client(row)
+    try:
+        client = _client(row)
+    except Exception as exc:  # noqa: BLE001 - a login that fails must not leave the run claimed with no Nessus scan
+        return exc
     try:
         created = client.create_scan(run.scan_name or f"cvENGINE - {run.project.slug}", list((run.hosts or {}).keys()),
                                      template_uuid=row.template_uuid, folder_id=row.folder_id, policy_id=row.policy_id)
@@ -599,12 +731,28 @@ def _start_queued(run, row):
     return None
 
 
+def _waited_too_long(run, row):
+    """A run gives up waiting for an unreachable Nessus after its time budget (``max_hours``)."""
+    since = run.unreachable_since
+    return since is not None and timezone.now() - since > timedelta(hours=max(1, int(row.max_hours or 4)))
+
+
+def _mark_unreachable(run):
+    if run.unreachable_since is None:
+        run.unreachable_since = timezone.now()
+        run.save(update_fields=["unreachable_since"])
+
+
 def tick():
     """One step: poll the running run, else start the oldest queued run. Safe to call from beat and from the request that queued."""
     from cveFeed import scan_control
     from cveFeed.models import NessusRun
     row = settings()
     result = {"started": None, "finished": None, "status": None}
+    try:
+        drop_old_reports()
+    except Exception:  # noqa: BLE001 - housekeeping never stops the tick
+        logger.info("could not drop old Nessus reports", exc_info=True)
     if not row.enabled:
         now = timezone.now()
         NessusRun.objects.filter(status="queued").update(status="stopped", error="Nessus integration is switched off", finished_at=now)
@@ -629,6 +777,9 @@ def tick():
         try:
             _process_running(running, row)
         except NessusError as exc:
+            if unreachable(exc) and not _waited_too_long(running, row):
+                _mark_unreachable(running)
+                return {**result, "status": "unreachable"}
             finish(running, "failed", exc.message)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Nessus run %s failed", running.pk)
@@ -657,6 +808,12 @@ def tick():
         return result
     entry = _activity_start(running)
     error = _start_queued(running, row)
+    if error is not None and unreachable(error) and not _waited_too_long(running, row):
+        # Nessus is down for now: give the run back to the queue untouched, it starts when Nessus answers again
+        NessusRun.objects.filter(pk=running.pk, status="running").update(status="queued", started_at=None, nessus_scan_id=None,
+                                                                        nessus_scan_uuid="", unreachable_since=running.unreachable_since or now)
+        _activity_settle(entry, running, f"Nessus run {running.pk} waits: Nessus cannot be reached right now")
+        return {**result, "status": "unreachable"}
     if error is not None:
         finish(running, "failed", getattr(error, "message", None) or f"Nessus could not start the scan ({type(error).__name__})")
         _activity_settle(entry, running, f"Nessus run {running.pk} on {_host_label(running)} failed: {running.error}")

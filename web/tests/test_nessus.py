@@ -479,3 +479,157 @@ class SettingsAndApiTests(Fixture, TestCase):
         from django_celery_beat.models import PeriodicTask
         task = PeriodicTask.objects.get(name="cvengine-nessus-poll")
         self.assertEqual((task.task, task.queue, task.enabled), ("nessus_tick", "nessus_queue", True))
+
+
+def _unreachable(row):
+    """A ``_client`` stand-in for a Nessus that does not answer at all (connection refused)."""
+    import requests
+    try:
+        raise requests.exceptions.ConnectionError("refused")
+    except requests.exceptions.ConnectionError as exc:
+        raise nessus_client.NessusError("Could not reach Nessus: ConnectionError") from exc
+
+
+def _tls_broken(row):
+    import requests
+    try:
+        raise requests.exceptions.SSLError("bad cert")
+    except requests.exceptions.SSLError as exc:
+        raise nessus_client.NessusError("TLS verification failed") from exc
+
+
+class PentyNessusApiTests(Fixture, TestCase):
+    """Penty (fork): /api/v1/penty/nessus* - one Nessus run for many hosts of a target, the kept raw report, and an unreachable Nessus."""
+    API = "/api/v1/penty/"
+
+    def setUp(self):
+        super().setUp()
+        from agentapi.auth import create_token
+        self.scan(names=("api.rt.test",), ip="93.184.216.5")   # same machine as www.rt.test
+        self.scan(names=("intra.rt.test",), ip="10.0.0.5")     # never sent to Nessus
+        _, self.token = create_token(self.root, "penty")
+        stranger = User.objects.create_user("stranger", password="x")
+        _, self.stranger = create_token(stranger, "stranger")
+        patcher = mock.patch("cveFeed.tasks.nessus_tick.apply_async")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def post(self, body, token=None):
+        from tests.test_agentapi import call
+        return call(token or self.token, "POST", self.API + "nessus-scans", body)
+
+    def get(self, path, token=None):
+        from tests.test_agentapi import call
+        return call(token or self.token, "GET", self.API + path)
+
+    def test_every_host_of_the_target_one_run_with_rejected_and_merged_and_the_same_ref_answers_it(self):
+        status, data = self.post({"target_id": self.domain.id, "external_ref": "penty-run-1"})
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["addresses"], ["93.184.216.5"])
+        self.assertEqual(data["hosts"], ["api.rt.test"])
+        self.assertEqual(data["merged"], [{"host": "www.rt.test", "with": "api.rt.test"}])
+        self.assertEqual([r["host"] for r in data["rejected"]], ["intra.rt.test"])
+        self.assertEqual((data["status"], data["queue_position"], data["target_id"], data["external_ref"]), ("queued", 1, self.domain.id, "penty-run-1"))
+        self.assertFalse(data["report_available"])
+        again_status, again = self.post({"target_id": self.domain.id, "external_ref": "penty-run-1"})
+        self.assertEqual((again_status, again["id"]), (200, data["id"]))
+        self.assertEqual(NessusRun.objects.count(), 1)
+        status, found = self.get("nessus-scans?external_ref=penty-run-1")
+        self.assertEqual((status, found["count"], found["results"][0]["id"]), (200, 1, data["id"]))
+        self.assertEqual(self.get("nessus-scans")[0], 400)
+        status, one = self.get(f"nessus-scans/{data['id']}")
+        self.assertEqual((status, one["id"]), (200, data["id"]))
+
+    def test_named_hosts_unknown_ones_and_outside_the_target(self):
+        status, data = self.post({"target_id": self.domain.id, "hosts": ["www.rt.test", "new.rt.test"]})
+        self.assertEqual(status, 201, data)
+        self.assertEqual(data["hosts"], ["www.rt.test"])
+        self.assertIn("run a Recon scan", data["rejected"][0]["reason"])
+        self.assertEqual(self.post({"target_id": self.domain.id, "hosts": ["other.example"]})[0], 400)
+        self.assertEqual(self.post({})[0], 400)
+
+    def test_nothing_that_may_be_scanned_is_a_422_with_the_reasons(self):
+        status, data = self.post({"target_id": self.domain.id, "hosts": ["intra.rt.test"]})
+        self.assertEqual(status, 422, data)
+        self.assertEqual(data["rejected"][0]["host"], "intra.rt.test")
+        self.assertFalse(NessusRun.objects.exists())
+
+    def test_switched_off_is_a_409_and_the_status_says_so(self):
+        self.settings.enabled = False
+        self.settings.save()
+        self.assertEqual(self.post({"target_id": self.domain.id})[0], 409)
+        with mock.patch("penty_api.services._nessus_reachable", return_value=True):
+            status, data = self.get("nessus")
+        self.assertEqual(status, 200)
+        self.assertEqual((data["enabled"], data["configured"], data["reachable"], data["queued_count"]), (False, True, True, 0))
+
+    def test_another_users_target_and_run_are_404(self):
+        self.assertEqual(self.post({"target_id": self.domain.id}, token=self.stranger)[0], 404)
+        _status, data = self.post({"target_id": self.domain.id})
+        for path in (f"nessus-scans/{data['id']}", f"nessus-scans/{data['id']}/report"):
+            self.assertEqual(self.get(path, token=self.stranger)[0], 404, path)
+        self.assertEqual(self.get("nessus-scans?external_ref=x", token=self.stranger)[1]["count"], 0)
+
+    def test_the_raw_report_is_kept_and_downloaded_and_old_ones_are_dropped(self):
+        from datetime import timedelta
+        from django.test import Client
+        _status, data = self.post({"target_id": self.domain.id, "hosts": ["www.rt.test"], "external_ref": "rep"})
+        self.assertEqual(self.get(f"nessus-scans/{data['id']}/report")[0], 404)
+        xml = xml_report("93.184.216.5", [HARD_ITEM, SOFT_ITEM])
+        with mock.patch.object(nessus_scan, "_client", return_value=FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})):
+            nessus_scan.tick()
+        with mock.patch.object(nessus_scan, "_client", return_value=FakeClient(xml=xml)):
+            nessus_scan.tick()
+        status, one = self.get(f"nessus-scans/{data['id']}")
+        self.assertEqual((one["status"], one["report_available"], one["partial"], one["report_size"]), ("done", True, False, len(xml)))
+        response = Client().get(self.API + f"nessus-scans/{data['id']}/report", HTTP_AUTHORIZATION=f"Bearer {self.token}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, xml)
+        self.assertEqual(response["X-Penty-Partial"], "0")
+        run = NessusRun.objects.get(pk=data["id"])
+        self.assertEqual(nessus_scan.drop_old_reports(), 0)
+        NessusRun.objects.filter(pk=run.pk).update(finished_at=timezone.now() - timedelta(days=15))
+        self.assertEqual(nessus_scan.drop_old_reports(), 1)
+        self.assertFalse(self.get(f"nessus-scans/{data['id']}")[1]["report_available"])
+
+    def test_stop_from_penty(self):
+        from tests.test_agentapi import call
+        _status, data = self.post({"target_id": self.domain.id})
+        status, stopped = call(self.token, "POST", self.API + f"nessus-scans/{data['id']}/stop")
+        self.assertEqual((status, stopped["status"], stopped["error"]), (200, "stopped", "Stopped from Penty"))
+        self.assertEqual(call(self.token, "POST", self.API + f"nessus-scans/{data['id']}/stop")[0], 409)
+
+    def test_an_unreachable_nessus_keeps_the_run_waiting_then_it_starts(self):
+        from datetime import timedelta
+        _status, data = self.post({"target_id": self.domain.id})
+        with mock.patch.object(nessus_scan, "_client", side_effect=_unreachable):
+            out = nessus_scan.tick()
+        run = NessusRun.objects.get(pk=data["id"])
+        self.assertEqual((out["status"], run.status, run.nessus_scan_id), ("unreachable", "queued", None))
+        self.assertIsNotNone(run.unreachable_since)
+        with mock.patch("penty_api.services._nessus_reachable", return_value=False):
+            status, info = self.get("nessus")
+        self.assertEqual((info["reachable"], bool(info["unreachable_since"])), (False, True))
+        starter = FakeClient(status={"status": "running", "progress": 10, "name": "x", "hosts": 0, "scan_end": None})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()  # starts it
+            nessus_scan.tick()  # a poll that answers clears the mark
+        run.refresh_from_db()
+        self.assertEqual((run.status, run.nessus_scan_id, run.unreachable_since), ("running", 44, None))
+        # unreachable while running: waits, then gives up after the time budget
+        with mock.patch.object(nessus_scan, "_client", side_effect=_unreachable):
+            self.assertEqual(nessus_scan.tick()["status"], "unreachable")
+            run.refresh_from_db()
+            self.assertEqual(run.status, "running")
+            NessusRun.objects.filter(pk=run.pk).update(unreachable_since=timezone.now() - timedelta(hours=self.settings.max_hours + 1))
+            nessus_scan.tick()
+        run.refresh_from_db()
+        self.assertEqual(run.status, "failed")
+
+    def test_a_tls_or_login_failure_fails_the_run_at_once(self):
+        _status, data = self.post({"target_id": self.domain.id})
+        with mock.patch.object(nessus_scan, "_client", side_effect=_tls_broken):
+            nessus_scan.tick()
+        run = NessusRun.objects.get(pk=data["id"])
+        self.assertEqual((run.status, run.error), ("failed", "TLS verification failed"))
+        self.assertIsNone(run.unreachable_since)

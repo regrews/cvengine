@@ -745,3 +745,145 @@ def start_retest(ctx, kind, finding_id):
     if current['status'] != 'fixed':
         svc.update_finding_status(ctx, project.slug, kind, int(finding_id), status='fixed', note='Retest requested from Penty')
     return svc.start_finding_retest(ctx, project.slug, kind, int(finding_id))
+
+
+# ----------------------------------------------------------------------------- Nessus (Penty "Nessus Scan")
+
+NESSUS_REACH_CACHE = 'penty:nessus:reachable'
+
+
+def _nessus_reachable(row):
+    """Whether the Nessus server answers at all (its unauthenticated /server/status), asked at most once a minute. Nothing here logs in."""
+    from django.core.cache import cache
+    if not row.base_url:
+        return None
+    cached = cache.get(NESSUS_REACH_CACHE)
+    if cached is not None and cached.get('url') == row.base_url:
+        return cached['ok']
+    import requests
+    try:
+        response = requests.get(row.base_url.rstrip('/') + '/server/status', verify=row.verify_tls, timeout=5)
+        ok = response.status_code < 500
+    except Exception:  # noqa: BLE001 - unreachable is the answer
+        ok = False
+    try:
+        cache.set(NESSUS_REACH_CACHE, {'url': row.base_url, 'ok': ok}, 60)
+    except Exception:  # noqa: BLE001
+        pass
+    return ok
+
+
+def nessus_status(ctx):
+    """Whether Penty can start Nessus scans: switched on and configured, reachable, the policy scans use, and the queue."""
+    from cveFeed import nessus_scan
+    from cveFeed.models import NessusRun
+    row = nessus_scan.settings()
+    configured = bool(row.base_url and row.username and row.password)
+    running = NessusRun.objects.filter(status='running').order_by('id').first()
+    waiting = NessusRun.objects.filter(status__in=('queued', 'running'), unreachable_since__isnull=False).order_by('unreachable_since').first()
+    return {
+        'enabled': bool(row.enabled), 'configured': configured,
+        'reachable': _nessus_reachable(row) if configured else None,
+        'unreachable_since': _iso(waiting.unreachable_since) if waiting else None,
+        'policy': {'id': row.policy_id, 'name': row.policy_name} if row.policy_id else None,
+        'max_hours': row.max_hours,
+        'running_run_id': running.pk if running else None,
+        'queued_count': NessusRun.objects.filter(status='queued').count(),
+    }
+
+
+def _nessus_run(run):
+    from cveFeed import nessus_scan
+    data = nessus_scan.serialize_run(run)
+    summary = run.summary or {}
+    data.update({
+        'target_id': run.target_id, 'external_ref': run.external_ref,
+        'queue_position': nessus_scan.queue_position(run),
+        'partial': bool(run.report_partial or summary.get('partial') or summary.get('stopped_at_budget')),
+        'report_available': bool(run.report_gz), 'report_size': run.report_size,
+        'unreachable_since': _iso(run.unreachable_since),
+    })
+    return data
+
+
+def _nessus_row(ctx, run_id, write=False):
+    """The Nessus run with this id when the caller can see its project (404 otherwise)."""
+    from cveFeed.models import NessusRun
+    run = NessusRun.objects.filter(id=run_id).select_related('project', 'requested_by').first()
+    if run is None:
+        raise ApiError(404, 'Nessus scan not found')
+    try:
+        svc.get_one_project(ctx, run.project.slug, write=write)
+    except ApiError as exc:
+        if exc.status == 404:
+            raise ApiError(404, 'Nessus scan not found')
+        raise
+    return run
+
+
+def start_nessus_scan(ctx, data):
+    """Queue one Nessus scan of a target's hosts: ``{target_id, hosts?, external_ref?}``. Without hosts every stored host of the target is
+    a candidate; each is vetted like any scanner target and the ones that pass are scanned together. 201 with the run, ``rejected`` and
+    ``merged``; 200 with the run an earlier request with the same ``external_ref`` started; 409 when Nessus is off; 422 when no host passes."""
+    from cveFeed import nessus_scan
+    target_id = data.get('target_id')
+    if target_id in (None, ''):
+        raise ApiError(400, 'missing field(s): target_id')
+    domain, project = _domain(ctx, target_id, write=True)
+    svc._refuse_excluded(project, domain)
+    names = _clean_hosts(domain, data.get('hosts'))
+    ref = str(data.get('external_ref') or '').strip()[:120]
+    try:
+        run, created, rejected, merged = nessus_scan.request_batch(project, domain, names or None, user=ctx.user, external_ref=ref)
+    except nessus_scan.NothingToScan as exc:
+        raise ApiError(422, exc.message, rejected=exc.rejected) from exc
+    except nessus_scan.NessusError as exc:
+        raise ApiError(409, exc.message) from exc
+    if created:
+        from cveFeed import activity
+        activity.log('scan', f'Penty started a Nessus scan of {len(run.hosts or {})} host(s) of {domain.name} (run #{run.pk})',
+                     project=project, nessus_run=run.pk)
+    run = type(run).objects.select_related('project', 'requested_by').get(pk=run.pk)
+    return {**_nessus_run(run), 'rejected': rejected, 'merged': merged}, 201 if created else 200
+
+
+def find_nessus_scans(ctx, params):
+    """The Nessus runs started with ``external_ref`` (newest first), limited to what the caller can see."""
+    from cveFeed.models import NessusRun
+    ref = str(params.get('external_ref') or '').strip()
+    if not ref:
+        raise ApiError(400, 'external_ref is required')
+    allowed = svc._allowed_ids(ctx.user)
+    rows = NessusRun.objects.filter(external_ref=ref).select_related('project', 'requested_by').order_by('-id')
+    if allowed is not None:
+        rows = rows.filter(project_id__in=list(allowed))
+    rows = list(rows[:50])
+    return {'count': len(rows), 'results': [_nessus_run(r) for r in rows]}
+
+
+def get_nessus_scan(ctx, run_id):
+    return _nessus_run(_nessus_row(ctx, run_id))
+
+
+def stop_nessus_scan(ctx, run_id):
+    from cveFeed import nessus_scan
+    run = _nessus_row(ctx, run_id, write=True)
+    if run.status not in ('queued', 'running'):
+        raise ApiError(409, 'Nessus scan is not queued or running')
+    nessus_scan.stop_run(run, actor=ctx.user, reason='Stopped from Penty')
+    run.refresh_from_db()
+    return _nessus_run(run)
+
+
+def nessus_report(ctx, run_id):
+    """The raw .nessus report of a finished run (``X-Penty-Partial: 1`` when the scan did not complete); 404 when none is kept."""
+    from django.http import HttpResponse
+    from cveFeed import nessus_scan
+    run = _nessus_row(ctx, run_id)
+    data = nessus_scan.report_bytes(run)
+    if data is None:
+        raise ApiError(404, 'no report is kept for this Nessus scan')
+    response = HttpResponse(data, content_type='application/xml')
+    response['Content-Disposition'] = f'attachment; filename="nessus-run-{run.pk}.nessus"'
+    response['X-Penty-Partial'] = '1' if run.report_partial else '0'
+    return response
