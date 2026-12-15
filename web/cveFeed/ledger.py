@@ -27,7 +27,7 @@ DEFAULT_TTL_HOURS = {'wafw00f': 7 * 24, 'source-scan': 7 * 24, 'nmap-fast': 7 * 
                      'wpscan': 7 * 24, 'wpscan-partial': 24, 'wpscan-redirected': 6, 'wpscan-not-scannable': 24, 'wpscan-thorough': 30 * 24, 'wpscan-thorough-partial': 24, 'wp-probe': 24, 'probe': 72, 'service-features': 7 * 24,
                      'testssl': 14 * 24, 'testssl-failed': 3 * 24, 'buckets': 7 * 24, 'buckets-failed': 24, 'vhost': 7 * 24, 'vhost-ip': 3 * 24, 'subapp': 7 * 24,
                      'nuclei-nocheck': 7 * 24, 'nuclei-auth': 24, 'nuclei-auth-refused': 24, 'route-auth-signed': 24, 'udp-scan': 7 * 24, 'udp-scan-failed': 24, 'udp-scan-noipv6': 24,
-                     'openvas': 7 * 24, 'openvas-failed': 3 * 24, 'supplier': 7 * 24, 'supplier-failed': 24,
+                     'openvas': 7 * 24, 'openvas-failed': 3 * 24, 'nessus': 7 * 24, 'nessus-failed': 3 * 24, 'supplier': 7 * 24, 'supplier-failed': 24,
                      'secrets-scan': 7 * 24, 'secrets-validate': 7 * 24, 'ssh-probe': 7 * 24, 'ssh-probe-failed': 24, 'java-runtime': 7 * 24, 'java-runtime-failed': 24,
                      'version-source': 7 * 24, 'version-source-failed': 24,
                      'nuclei-netdetect': 7 * 24, 'nuclei-netdetect-failed': 24, 'nuclei-netdetect-nocheck': 7 * 24,  # cveFeed.network_detection

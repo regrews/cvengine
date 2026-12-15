@@ -36,6 +36,7 @@ Start with the [project README](../README.md) for what cvENGINE is and how to in
 | [WATCHDOG.md](WATCHDOG.md) | The outer watchdog: a process outside the workers that restarts a missing or hung lane, lifts a starved discovery pool, feeds idle Sentinels, stands down during an update, checks that each fix worked and tells you when it could not |
 | [SECRETS-PLAN.md](SECRETS-PLAN.md) | The 1.4 exposed-secrets design: a project secrets inventory built on the Kingfisher detector, run by the Sentinel, with severity rules, gated read-only validation |
 | [OPENVAS.md](OPENVAS.md)               | The optional OpenVAS (Greenbone) scanner: the compose profile, the hardware floor and resource guard, which hosts it scans and how, the safe scan configuration, how results become findings, and what is not verified |
+| [NESSUS.md](NESSUS.md)                 | The optional on-demand Nessus Professional integration: connection settings, the UI-session API flow, what a scan does, how results become findings, and the API |
 | [TAILSCALE.md](TAILSCALE.md)           | Attaching a tailnet: the scanner's node, device import and auto-scan, the Tailscale checks, and how tailnet addresses are allowed                                                                                      |
 | [HOST-INVENTORY.md](HOST-INVENTORY.md) | Hosts reporting about themselves: the Linux, macOS and Windows scripts, what they collect, the report format, how it finds its host, and the local CVEs it makes decidable                                             |
 

@@ -3805,6 +3805,93 @@ const pages = {
       return box;
     }
 
+    // On-demand Nessus Professional scan of this host: the server queues it, a worker launches it in Nessus, imports the report
+    // into this host's findings/CVE matches. Polls while the run is queued or running.
+    function nessusScanSection(h, project) {
+      const box = el("div", "why");
+      box.append(el("h3", "sec", "Nessus scan"), el("p", "note", "Run a Nessus Professional scan of this host now. Findings and CVE matches it reports are imported into cvENGINE when it finishes."));
+      const body = el("div", "note");
+      box.append(body);
+      const path = `${baseOf(project)}/nessus-scans`;
+      let timer = null;
+      let live = true;
+      const stopPoll = () => { live = false; if (timer) { clearTimeout(timer); timer = null; } };
+      const LABEL = { queued: "Queued", running: "Running", done: "Completed", failed: "Failed", stopped: "Stopped" };
+      const TONE = { queued: "queued", running: "smoke", done: "success", failed: "fire", stopped: "queued" };
+      const draw = (data) => {
+        if (!box.isConnected) { stopPoll(); return; }
+        stopPoll();
+        body.textContent = "";
+        const run = data.run;
+        if (!data.configured) {
+          body.append(el("p", "note", data.enabled ? "Nessus is enabled but its connection settings are incomplete. An App Admin can finish them under Administration > Nessus." : "Nessus is not switched on. An App Admin configures it under Administration > Nessus."));
+          return;
+        }
+        if (run) {
+          const line = el("div", "host-assess-head");
+          line.append(badge(LABEL[run.status] || run.status, TONE[run.status] || ""));
+          if (run.status === "running" && run.progress) line.append(el("span", "note", `${run.progress}%`));
+          if (run.scan_name) line.append(el("span", "note", run.scan_name));
+          body.append(line);
+          if (run.error) body.append(el("p", "note", run.error));
+          if (run.status === "done") {
+            const sm = run.summary || {};
+            body.append(el("p", "note", `${sm.findings || 0} finding${(sm.findings || 0) === 1 ? "" : "s"} imported, ${sm.evidence || 0} CVE match${(sm.evidence || 0) === 1 ? "" : "es"}${sm.resolved ? `, ${sm.resolved} resolved` : ""}${sm.partial ? " (partial scan)" : ""}.`));
+            const links = el("p", "note");
+            links.append(el("a", "", "View findings", { href: `/cve/${encodeURIComponent(project)}/vulns/?host=${encodeURIComponent(h.host)}` }),
+              document.createTextNode(" · "),
+              el("a", "", "View CVE matches", { href: `/cve/${encodeURIComponent(project)}/matches/?host=${encodeURIComponent(h.host)}` }));
+            body.append(links);
+          }
+          if (run.status === "queued" || run.status === "running") {
+            const stop = el("button", "btn ghost sm", "Stop scan", { type: "button" });
+            stop.onclick = async () => {
+              stop.disabled = true;
+              try { draw({ ...data, run: await api("POST", `${path}/${run.id}/stop`, {}) }); }
+              catch (err) { toast(err.message, true); stop.disabled = false; }
+            };
+            const row = el("div", "host-assess-head");
+            row.append(stop);
+            body.append(row);
+            live = true;
+            timer = setTimeout(async () => {
+              if (!live || !box.isConnected) return;
+              try { draw(await api("GET", `${path}?host_id=${encodeURIComponent(h.id)}`)); }
+              catch (err) { body.append(el("p", "note", `Status refresh failed: ${err.message}`)); }
+            }, 5000);
+          }
+        } else {
+          body.append(el("p", "note", "No Nessus scan has been run on this host yet."));
+        }
+        if (!run || !["queued", "running"].includes(run.status)) {
+          const go = el("button", "btn sm", "Scan with Nessus", { type: "button" });
+          go.disabled = !!(h.excluded || h.archived);
+          if (h.excluded) go.title = "This host is excluded from scanning";
+          else if (h.archived) go.title = "Restore this host before scanning";
+          go.onclick = async () => {
+            go.disabled = true;
+            go.textContent = "Queueing…";
+            try {
+              const created = await api("POST", path, { host_id: h.id });
+              toast(created.created ? "Nessus scan queued" : "A Nessus scan of this host is already queued or running");
+              draw({ ...data, run: created });
+            } catch (err) {
+              toast(err.message, true);
+              go.disabled = false;
+              go.textContent = "Scan with Nessus";
+            }
+          };
+          const actions = el("div", "host-assess-head");
+          actions.append(go);
+          body.append(actions);
+        }
+      };
+      const first = () => api("GET", `${path}?host_id=${encodeURIComponent(h.id)}`).then(draw).catch((err) => { if (box.isConnected) body.textContent = err.message; });
+      // the host's id changes when the pane is redrawn; a fresh section fetches its own state
+      first();
+      return box;
+    }
+
     // the alias beside the title of the open host, after it was saved
     function paintAlias(h) {
       const tag = pane.querySelector(".host-alias");
@@ -4188,7 +4275,7 @@ const pages = {
         })
         .catch(() => {});
       if (ALL) S.manage.append(assetInfoReadOnly(h));
-      else S.manage.append(assetInfo(h), hostOwnerBox(h), hostActions(h));
+      else S.manage.append(assetInfo(h), hostOwnerBox(h), nessusScanSection(h, projectOf(h)), hostActions(h));
       foldTabs();
       const loadInventory = renderHostInventory(S.inventory, { h, project: projectOf(h), readOnly: ALL });
       const tabLabels = { overview: "Overview", services: "Services", web: "Web", findings: "Findings", inventory: "Inventory", changes: "History", manage: "Manage" };

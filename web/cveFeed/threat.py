@@ -715,6 +715,8 @@ def triage_held_q(prefix="", match=False):
 NUCLEI_SOURCES = ("nuclei", "nuclei-cve")  # a nuclei scan, and cvENGINE's own CVE template pass (cveFeed.templategen files behaviour hits only)
 OPENVAS_SOURCE = "openvas"
 OPENVAS_CONFIRMED_TAG = "qod-confirmed"
+NESSUS_SOURCE = "nessus"
+NESSUS_CONFIRMED_TAG = "nessus-confirmed"
 UNSCREENED_TAG = "unscreened-same-body"  # cveFeed.nuclei_fp.UNSCREENED_TAG: a hit the catch-all screen could not rule out
 DETECTION_TAGS = ("tech", "detect", "version", "fingerprint")  # nuclei tags of templates that name a product or read a version
 DETECTION_TEMPLATE_WORDS = ("detect", "version", "fingerprint")  # in a template id: tech-detect, apache-version, ...
@@ -737,11 +739,13 @@ def finding_proves_itself(vuln):
         return BBOT_LOW_CONFIDENCE_TAG not in {t.name or "" for t in vuln.tags.all()}
     if source in SELF_CHECKED_SOURCES or oast_proven(vuln):  # an out-of-band callback is the flaw shown (audit N1)
         return True
-    if source not in (*NUCLEI_SOURCES, OPENVAS_SOURCE):
+    if source not in (*NUCLEI_SOURCES, OPENVAS_SOURCE, NESSUS_SOURCE):
         return False
     tags = {t.name or "" for t in vuln.tags.all()}
     if source == OPENVAS_SOURCE:
         return OPENVAS_CONFIRMED_TAG in tags
+    if source == NESSUS_SOURCE:
+        return NESSUS_CONFIRMED_TAG in tags
     template = (getattr(vuln, "template_id", "") or "").lower()
     return (bool(getattr(vuln, "response", "") or "") and UNSCREENED_TAG not in tags and not tags & set(DETECTION_TAGS)
             and not any(word in template for word in DETECTION_TEMPLATE_WORDS))
@@ -762,7 +766,7 @@ def finding_proves_itself_q(prefix=""):
               & ~tagged(UNSCREENED_TAG, *DETECTION_TAGS) & ~detection_template)
     self_checked = Q(**{p + "source__in": SELF_CHECKED_SOURCES}) & ~(Q(**{p + "source": "bbot"}) & tagged(BBOT_LOW_CONFIDENCE_TAG))
     return (self_checked | nuclei | (Q(**{p + "source": OPENVAS_SOURCE}) & tagged(OPENVAS_CONFIRMED_TAG))
-            | oast_proven_q(p))
+            | (Q(**{p + "source": NESSUS_SOURCE}) & tagged(NESSUS_CONFIRMED_TAG)) | oast_proven_q(p))
 
 
 def oast_proven_q(prefix=""):

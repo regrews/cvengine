@@ -1017,6 +1017,50 @@ def request_host_assessment(ctx, slug, host_id):
     return {**serialize(job), 'created': created}
 
 
+def request_nessus_scan(ctx, slug, host_id):
+    """Queue an on-demand Nessus Professional scan of one inventoried host; the host is vetted like every other scanner target
+    (owned by the project, not excluded or archived, a stored numeric address that may be scanned) and the result is imported into the
+    host's findings when the scan finishes."""
+    from cveFeed import nessus_scan
+    from startScan.models import Subdomain
+    project, _ = get_project(ctx, slug, write=True)
+    host_id = _host_id(host_id)
+    sub = Subdomain.objects.filter(pk=host_id, target_domain__project=project).select_related('target_domain').first()
+    if not sub:
+        raise ApiError(404, 'host not found')
+    try:
+        run, created = nessus_scan.request_scan(project, sub, user=ctx.user)
+    except nessus_scan.NessusError as exc:
+        raise ApiError(409, exc.message) from exc
+    return {**nessus_scan.serialize_run(run), 'created': created}
+
+
+def stop_nessus_scan(ctx, slug, run_id):
+    """Stop a queued or running Nessus scan of one project (also asks Nessus to stop its scan)."""
+    from cveFeed import nessus_scan
+    from cveFeed.models import NessusRun
+    project, _ = get_project(ctx, slug, write=True)
+    run = NessusRun.objects.filter(pk=_int_param(run_id, 'run_id'), project=project).first()
+    if not run:
+        raise ApiError(404, 'Nessus scan not found')
+    return nessus_scan.stop_run(run, actor=ctx.user)
+
+
+def latest_nessus_scan(ctx, slug, host_id):
+    """The newest Nessus scan run of one inventoried host and whether the integration is switched on."""
+    from cveFeed import nessus_scan
+    from cveFeed.models import NessusSettings
+    from startScan.models import Subdomain
+    project, _ = get_one_project(ctx, slug)
+    sub = Subdomain.objects.filter(pk=_host_id(host_id), target_domain__project=project).first()
+    if not sub:
+        raise ApiError(404, 'host not found')
+    row = NessusSettings.current()
+    run = nessus_scan.latest_for_host(project, sub.name)
+    return {'enabled': bool(row.enabled), 'configured': bool(row.enabled and row.base_url and row.username and row.password),
+            'run': nessus_scan.serialize_run(run) if run else None}
+
+
 def _screenshot_host_row(ctx, slug, host_id, write):
     from startScan.models import Subdomain
     project, _ = get_project(ctx, slug, write=True) if write else get_one_project(ctx, slug)

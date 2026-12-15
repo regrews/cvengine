@@ -146,6 +146,15 @@ def openvas_sweep():
     return openvas_scan.tick()
 
 
+@app.task(name='nessus_tick', bind=False, queue='nessus_queue')
+def nessus_tick():
+    """Every minute while the Nessus integration is configured (and at once after a person requests a scan): one step of the on-demand
+    Nessus pipeline, which starts a queued scan or polls the running one and imports its .nessus report (see ``cveFeed.nessus_scan``).
+    It has a queue of its own so an export or upload never holds up the feed workers."""
+    from cveFeed import nessus_scan
+    return nessus_scan.tick()
+
+
 @app.task(name='supplier_sweep', bind=False, queue='supplier_queue')
 def supplier_sweep():
     """Daily: the passive posture checks of every project's due third-party suppliers (TLS, email authentication, security headers, banners), a few

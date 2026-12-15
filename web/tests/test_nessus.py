@@ -1,0 +1,403 @@
+"""The on-demand Nessus Professional integration: the UI-session client (X-Cookie token + X-API-Token), the .nessus parser,
+the import into findings/CVE matches, the one-at-a-time tick, the settings API and the queue wiring."""
+import json
+from html import escape as _html_escape
+from unittest import mock
+
+from django.contrib.auth.models import User
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
+
+from cveFeed import nessus_client, nessus_scan
+from cveFeed.models import CVEEntry, CVEMatch, NessusRun, NessusSettings, ProbeObservation
+from dashboard.models import AuditLog, Org, OrgMembership
+from startScan.models import Vulnerability
+from tests.test_route_auth import RouteFixture
+from tests.test_settings import send
+from tests.test_tenancy import client_for
+
+
+def _esc(value):
+    return _html_escape(str(value), quote=True)
+
+
+def xml_report(host, items):
+    """A minimal .nessus document with the ReportItem shape Nessus 10 writes (attributes for the plugin identity, children for the rest)."""
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>', "<NessusClientData_v2>", f'<Report name="cvengine"><ReportHost name="{_esc(host)}">']
+    for item in items:
+        attributes = (f'port="{_esc(item.get("port", 443))}" svc_name="{_esc(item.get("svc", "https"))}" protocol="{_esc(item.get("protocol", "tcp"))}" '
+                      f'severity="{_esc(item.get("severity", 3))}" pluginID="{_esc(item.get("plugin_id", "100001"))}" '
+                      f'pluginName="{_esc(item.get("name", "Test plugin"))}" pluginFamily="{_esc(item.get("family", "General"))}"')
+        parts.append(f"<ReportItem {attributes}>")
+        for tag in ("plugin_type", "cve", "cvss3_base_score", "cvss3_vector", "cvss_base_score", "cvss_vector", "synopsis", "description",
+                    "solution", "plugin_output", "see_also", "xref", "cpe", "exploit_available", "risk_factor"):
+            value = item.get(tag)
+            if value is None:
+                continue
+            for one in (value if isinstance(value, list) else [value]):
+                parts.append(f"<{tag}>{_esc(one)}</{tag}>")
+        parts.append("</ReportItem>")
+    parts += ["</ReportHost></Report>", "</NessusClientData_v2>"]
+    return "\n".join(parts).encode()
+
+
+HARD_ITEM = {"port": 443, "protocol": "tcp", "plugin_id": "100001", "name": "Apache < 2.4.51 Path Traversal", "family": "Web Servers",
+             "severity": 3, "plugin_type": "remote", "cve": "CVE-2021-41773", "cvss3_base_score": "7.5",
+             "cvss3_vector": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N", "synopsis": "The remote web server is affected.",
+             "description": "The version of Apache installed on the remote host is affected by a path traversal flaw.",
+             "solution": "Update Apache to 2.4.51 or later.", "plugin_output": "Installed version: 2.4.49\nPath traversal confirmed.",
+             "see_also": "https://httpd.apache.org/security/\nnot a url", "risk_factor": "High"}
+SOFT_ITEM = {"port": 22, "protocol": "tcp", "plugin_id": "100002", "name": "OpenSSH version check", "family": "Service detection",
+             "severity": 2, "plugin_type": "remote", "cve": "CVE-2019-0001", "cvss3_base_score": "5.3",
+             "synopsis": "An old OpenSSH is running.", "description": "Nessus has not tested for this issue but has instead relied only on the "
+             "application's self-reported version number.", "solution": "Upgrade OpenSSH.", "plugin_output": "Installed version: 7.2", "risk_factor": "Medium"}
+INFO_ITEM = {"port": 80, "plugin_id": "100003", "name": "HTTP Server Type and Version", "severity": 0, "plugin_type": "remote",
+             "plugin_output": "Server: nginx"}
+PLAIN_ITEM = {"port": 443, "plugin_id": "100004", "name": "TLS weak cipher suites", "family": "SSL and TLS", "severity": 2, "plugin_type": "remote",
+              "synopsis": "The service accepts weak ciphers.", "description": "The remote TLS service accepts a weak cipher suite.",
+              "solution": "Disable the weak cipher suites.", "plugin_output": "TLS_RSA_WITH_3DES_EDE_CBC_SHA accepted"}
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, content=None, ctype="application/json"):
+        self.status_code = status
+        self._payload = payload
+        self.content = content if content is not None else (json.dumps(payload).encode() if payload is not None else b"")
+        self.headers = {"Content-Type": ctype}
+
+    def json(self):
+        if self._payload is not None:
+            return self._payload
+        return json.loads(self.content.decode())
+
+
+class ClientTests(SimpleTestCase):
+    def test_login_sends_the_ui_token_and_uses_both_headers_afterwards(self):
+        calls = []
+
+        def fake_request(method, url, json=None, headers=None, timeout=None):
+            calls.append((method, url, json, headers))
+            if url.endswith("/session"):
+                return FakeResponse(200, {"token": "abc123"})
+            if url.endswith("/server/properties"):
+                return FakeResponse(200, {"server_version": "10.12.1", "server_build": "20018", "license": {"type": "professional", "name": "Nessus Professional", "features": {"scan_api": False}}})
+            if url.endswith("/scans") and method == "POST":
+                return FakeResponse(200, {"scan": {"id": 41, "uuid": "u-41", "name": "cvENGINE - P"}})
+            if url.endswith("/scans/41/export") and method == "POST":
+                return FakeResponse(200, {"file": 379438558, "token": "not-an-int"})
+            if url.endswith("/export/379438558/status"):
+                return FakeResponse(200, {"status": "ready"})
+            if url.endswith("/export/379438558/download"):
+                return FakeResponse(200, content=b'<?xml version="1.0"?><NessusClientData_v2></NessusClientData_v2>', ctype="application/xml")
+            return FakeResponse(200, {})
+
+        with mock.patch.object(nessus_client.requests.Session, "request", side_effect=fake_request):
+            with nessus_client.NessusClient("https://nessus.test:8834/", "gork", "pw", verify_tls=False) as client:
+                info = client.server_properties()
+                self.assertEqual((info["version"], info["license_type"], info["scan_api"]), ("10.12.1", "professional", False))
+                created = client.create_scan("cvENGINE - P", ["93.184.216.5"], template_uuid=nessus_client.BASIC_NETWORK_TEMPLATE, folder_id=3)
+                self.assertEqual((created["id"], created["uuid"]), (41, "u-41"))
+                xml = client.export_nessus(41, wait_seconds=10, poll_seconds=0)
+                self.assertTrue(xml.startswith(b"<?xml"))
+        self.assertEqual(calls[0][0:2], ("POST", "https://nessus.test:8834/session"))
+        self.assertEqual(calls[0][3]["X-API-Token"], nessus_client.DEFAULT_UI_API_TOKEN)
+        self.assertNotIn("X-Cookie", calls[0][3])
+        self.assertEqual(calls[1][3]["X-Cookie"], "token=abc123")
+        self.assertEqual(calls[1][3]["X-API-Token"], nessus_client.DEFAULT_UI_API_TOKEN)
+        create_call = next(c for c in calls if c[0] == "POST" and c[1].endswith("/scans"))
+        self.assertEqual(create_call[2]["settings"]["text_targets"], "93.184.216.5")
+        export_calls = [c for c in calls if "/export" in c[1] and ("status" in c[1] or "download" in c[1])]
+        self.assertEqual(len(export_calls), 2)
+        self.assertTrue(all("379438558" in c[1] for c in export_calls))  # the integer file id, never the string token
+
+    def test_errors_are_plain_and_never_include_credentials(self):
+        with mock.patch.object(nessus_client.requests.Session, "request", return_value=FakeResponse(412, {"error": "API is not available"})):
+            with self.assertRaises(nessus_client.NessusError) as caught:
+                nessus_client.NessusClient("https://nessus.test:8834", "gork", "super-secret", verify_tls=True)
+            self.assertEqual(caught.exception.message, "API is not available")
+            self.assertNotIn("super-secret", str(caught.exception))
+
+
+class ParserTests(SimpleTestCase):
+    def test_parses_attributes_and_fields_and_skips_info(self):
+        parsed = nessus_scan.parse_report(xml_report("93.184.216.5", [HARD_ITEM, SOFT_ITEM, INFO_ITEM]))
+        items = parsed["93.184.216.5"]
+        self.assertEqual([i["plugin_id"] for i in items], ["100001", "100002"])
+        hard, soft = items
+        self.assertEqual((hard["port"], hard["protocol"], hard["severity"], hard["cvss_score"], hard["cves"]), (443, "tcp", 3, 7.5, ["CVE-2021-41773"]))
+        self.assertTrue(hard["hard"])
+        self.assertEqual(hard["see_also"], ["https://httpd.apache.org/security/"])
+        self.assertFalse(soft["hard"])  # "has not tested for this issue" is a version read, not hard evidence
+        self.assertEqual(soft["plugin_type"], "remote")
+
+    def test_refuses_doctype_and_nonsense(self):
+        for payload in (b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><NessusClientData_v2/>', b"<other/>", b"not xml", b""):
+            with self.assertRaises(ValueError):
+                nessus_scan.parse_report(payload)
+
+
+class Fixture(RouteFixture):
+    def setUp(self):
+        super().setUp()
+        self.scan_obj = self.scan(names=("www.rt.test",), ip="93.184.216.5")
+        self.sub = self.scan_obj.subdomain_set.get(name="www.rt.test")
+        self.cve = CVEEntry.objects.create(cve_id="CVE-2021-41773", title="Apache path traversal", published_at=timezone.now(), cvss=7.5)
+        self.cve2 = CVEEntry.objects.create(cve_id="CVE-2019-0001", title="Old thing", published_at=timezone.now(), cvss=5.3)
+        NessusSettings.objects.all().delete()
+        self.settings = NessusSettings.current()
+        self.settings.enabled = True
+        self.settings.base_url = "https://nessus.test:8834"
+        self.settings.username = "gork"
+        self.settings.password = "secret"
+        self.settings.save()
+        self.root = User.objects.create_superuser("nroot", "n@x.io", "x")
+        self.admin = User.objects.create_user("nadmin", password="x")
+        org = Org.objects.create(name="N", slug="n")
+        OrgMembership.objects.create(user=self.admin, org=org, role="admin")
+
+
+class FakeClient:
+    def __init__(self, status=None, xml=b""):
+        self.status = status or {"status": "completed", "progress": 100, "name": "cvENGINE - P", "hosts": 1, "scan_end": 1}
+        self.xml = xml
+        self.created = []
+        self.launched = []
+        self.deleted = []
+        self.stopped = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def close(self):
+        pass
+
+    def create_scan(self, name, targets, template_uuid=None, folder_id=None):
+        self.created.append((name, list(targets), template_uuid, folder_id))
+        return {"id": 44, "uuid": "u-44", "name": name}
+
+    def launch_scan(self, scan_id):
+        self.launched.append(scan_id)
+        return {}
+
+    def scan_status(self, scan_id):
+        return self.status
+
+    def export_nessus(self, scan_id, **kw):
+        return self.xml
+
+    def stop_scan(self, scan_id):
+        self.stopped.append(scan_id)
+        return {}
+
+    def delete_scan(self, scan_id):
+        self.deleted.append(scan_id)
+        return True
+
+
+class RequestAndTickTests(Fixture, TestCase):
+    def test_request_queues_one_run_for_the_host_and_enqueues_the_tick(self):
+        with mock.patch("cveFeed.tasks.nessus_tick.apply_async") as queued:
+            run, created = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        self.assertTrue(created)
+        self.assertEqual((run.status, run.hosts, run.requested_by_id), ("queued", {"93.184.216.5": "www.rt.test"}, self.root.pk))
+        self.assertEqual(queued.call_args.kwargs.get("queue"), nessus_scan.QUEUE)
+        again, created_again = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        self.assertFalse(created_again)
+        self.assertEqual(again.pk, run.pk)  # one active run per host
+
+    def test_switched_off_or_excluded_hosts_are_refused(self):
+        self.settings.enabled = False
+        self.settings.save()
+        with self.assertRaises(nessus_scan.NessusError) as caught:
+            nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        self.assertIn("not switched on", caught.exception.message)
+        self.settings.enabled = True
+        self.settings.save()
+        from cveFeed.models import HostExclusion
+        HostExclusion.objects.create(org=self.project.org, host="www.rt.test", include_subdomains=False)
+        with self.assertRaises(nessus_scan.NessusError) as caught:
+            nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        self.assertIn("excluded", caught.exception.message)
+
+    def test_a_shared_cdn_host_is_refused(self):
+        self.sub.is_cdn = True
+        self.sub.save(update_fields=["is_cdn"])
+        with self.assertRaises(nessus_scan.NessusError) as caught:
+            nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        self.assertIn("not the project's to test", caught.exception.message)
+
+    def test_tick_creates_launches_and_then_imports_the_report(self):
+        run, _ = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        starter = FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            out = nessus_scan.tick()
+        self.assertEqual(out["started"], run.pk)
+        run.refresh_from_db()
+        self.assertEqual((run.status, run.nessus_scan_id, run.nessus_scan_uuid, run.nessus_status), ("running", 44, "u-44", "running"))
+        self.assertEqual(starter.created[0][1], ["93.184.216.5"])
+        self.assertEqual(starter.launched, [44])
+        self.assertEqual(starter.deleted, [])  # never deleted while it is still running
+        # a poll while still running must not delete the scan either
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()
+        self.assertEqual(starter.deleted, [])
+        done = FakeClient(xml=xml_report("93.184.216.5", [HARD_ITEM, SOFT_ITEM, INFO_ITEM, PLAIN_ITEM]))
+        with mock.patch.object(nessus_scan, "_client", return_value=done):
+            out = nessus_scan.tick()
+        self.assertEqual(out["status"], "done")
+        run.refresh_from_db()
+        self.assertEqual(run.status, "done")
+        self.assertEqual((run.summary["hosts_scanned"], run.summary["findings"], run.summary["evidence"]), (1, 3, 2))
+        self.assertEqual(done.deleted, [44])
+        www = self.sub
+        hard = Vulnerability.objects.get(subdomain=www, source="nessus", template_id="nessus:100001")
+        self.assertEqual((hard.severity, hard.cvss_score, hard.type, hard.http_url), (3, 7.5, "nessus", "www.rt.test:443"))
+        self.assertEqual(hard.name, "Nessus: Apache < 2.4.51 Path Traversal")
+        self.assertEqual(list(hard.cve_ids.values_list("name", flat=True)), ["CVE-2021-41773"])
+        self.assertIn("nessus-confirmed", set(hard.tags.values_list("name", flat=True)))
+        plain = Vulnerability.objects.get(template_id="nessus:100004")
+        self.assertFalse(plain.cve_ids.exists())
+        self.assertTrue(plain.open_status)
+        match = CVEMatch.objects.get(cve_entry=self.cve, source="nessus")
+        self.assertEqual((match.template_result, match.template_id, match.version_in_range, match.confidence), ("vulnerable", "nessus:100001", True, 0.95))
+        self.assertEqual((match.evidence["plugin_id"], match.evidence["port"], match.evidence["confirmed"]), ("100001", "443/tcp", True))
+        soft = CVEMatch.objects.get(cve_entry=self.cve2, source="nessus")
+        self.assertEqual((soft.template_result, soft.version_in_range), ("", None))
+        self.assertLess(soft.confidence, 0.95)
+        self.assertEqual(ProbeObservation.objects.filter(probe="nessus", kind="nessus", outcome="found").count(), 3)
+
+    def _run_scan(self, xml, partial=False):
+        run, _ = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        starter = FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()
+        if partial:
+            summary = nessus_scan.import_report(run, xml, partial=True)
+            nessus_scan.finish(run, "done", summary=summary)
+            return run
+        done = FakeClient(xml=xml)
+        with mock.patch.object(nessus_scan, "_client", return_value=done):
+            nessus_scan.tick()
+        return run
+
+    def test_a_complete_report_resolves_a_finding_it_no_longer_reports_and_a_partial_one_does_not(self):
+        self._run_scan(xml_report("93.184.216.5", [HARD_ITEM]))
+        self.assertTrue(Vulnerability.objects.get(template_id="nessus:100001").open_status)
+        # a partial scan omits it: nothing closes
+        self._run_scan(xml_report("93.184.216.5", [SOFT_ITEM]), partial=True)
+        self.assertTrue(Vulnerability.objects.get(template_id="nessus:100001").open_status)
+        # a complete scan omits it: the finding closes and the match is marked no_match
+        self._run_scan(xml_report("93.184.216.5", [SOFT_ITEM]))
+        self.assertFalse(Vulnerability.objects.get(template_id="nessus:100001").open_status)
+        self.assertEqual(CVEMatch.objects.get(cve_entry=self.cve, source="nessus").template_result, "no_match")
+
+    def test_a_failed_nessus_scan_marks_the_run_failed_and_closes_nothing(self):
+        run, _ = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        starter = FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()
+        failed = FakeClient(status={"status": "canceled", "progress": 0, "name": "x", "hosts": 0, "scan_end": 1})
+        with mock.patch.object(nessus_scan, "_client", return_value=failed):
+            nessus_scan.tick()
+        run.refresh_from_db()
+        self.assertEqual(run.status, "failed")
+        self.assertIn("canceled", run.error)
+        self.assertEqual(failed.deleted, [44])
+
+    def test_a_paused_platform_stops_the_running_scan(self):
+        from cveFeed.models import ScanControl
+        run, _ = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        starter = FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()
+        ScanControl.objects.update_or_create(pk=1, defaults={"paused": True})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()
+        run.refresh_from_db()
+        self.assertEqual((run.status, starter.stopped), ("stopped", [44]))
+
+    def test_latest_for_host_and_stop(self):
+        run, _ = nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        self.assertEqual(nessus_scan.latest_for_host(self.project, "www.rt.test").pk, run.pk)
+        self.assertIsNone(nessus_scan.latest_for_host(self.project, "other.rt.test"))
+        out = nessus_scan.stop_run(run)
+        self.assertEqual(out["status"], "stopped")
+        self.assertEqual(nessus_scan.latest_for_host(self.project, "www.rt.test").status, "stopped")
+
+
+def _mark_partial(run, xml):
+    return nessus_scan.import_report(run, xml, partial=True)
+
+
+class SettingsAndApiTests(Fixture, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.c = client_for(self.root)
+
+    def test_superuser_only_and_password_is_write_only(self):
+        for method, path, body in (("GET", "nessus", None), ("PUT", "nessus", {}), ("POST", "nessus/test", {})):
+            self.assertEqual(send(client_for(self.admin), method, path, body)[0], 403, path)
+        status, data = send(self.c, "PUT", "nessus", {"base_url": "https://nessus.test:8834/", "username": "gork", "password": "new-secret-pw",
+                                                      "enabled": True, "verify_tls": False, "max_hours": 6})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["settings"]["base_url"], "https://nessus.test:8834")
+        self.assertTrue(data["settings"]["password_set"])
+        self.assertNotIn("new-secret-pw", json.dumps(data))
+        row = NessusSettings.current()
+        self.assertEqual((row.password, row.verify_tls, row.max_hours, row.enabled), ("new-secret-pw", False, 6, True))
+        # blank password keeps the stored one
+        status, data = send(self.c, "PUT", "nessus", {"password": "", "username": "gork2"})
+        self.assertEqual(status, 200, data)
+        row.refresh_from_db()
+        self.assertEqual((row.password, row.username), ("new-secret-pw", "gork2"))
+        self.assertTrue(AuditLog.objects.filter(action__startswith="nessus.").exists())
+
+    def test_bad_settings_are_refused(self):
+        for body in ({"base_url": "ftp://x"}, {"folder_id": 0}, {"max_hours": 99}, {"enabled": "yes"},
+                     {"base_url": "", "username": "", "password": "", "enabled": True}):
+            self.assertEqual(send(self.c, "PUT", "nessus", body)[0], 400, body)
+
+    def test_connection_test_reports_success_and_failure_and_keeps_only_safe_state(self):
+        info = {"version": "10.12.1", "build": "20018", "license_type": "professional", "license_name": "Nessus Professional",
+                "scan_api": False, "templates": [{"uuid": NessusSettings.DEFAULT_TEMPLATE_UUID, "title": "Basic Network Scan"}]}
+        with mock.patch.object(nessus_client, "probe", return_value=info):
+            status, data = send(self.c, "POST", "nessus/test", {})
+        self.assertEqual((status, data["ok"], data["state"]["template_found"]), (200, True, True))
+        self.assertEqual(NessusSettings.current().state["version"], "10.12.1")
+        with mock.patch.object(nessus_client, "probe", side_effect=nessus_client.NessusError("API is not available")):
+            status, data = send(self.c, "POST", "nessus/test", {})
+        self.assertEqual((status, data["ok"], data["error"]), (200, False, "API is not available"))
+        self.assertFalse(data["state"]["ok"])
+
+    def test_the_host_scan_routes_queue_and_report(self):
+        from agentapi.services import Ctx, latest_nessus_scan, request_nessus_scan
+        ctx = Ctx(user=self.root)
+        with mock.patch("cveFeed.tasks.nessus_tick.apply_async"):
+            out = request_nessus_scan(ctx, self.project.slug, self.sub.pk)
+        self.assertTrue(out["created"])
+        self.assertEqual(out["status"], "queued")
+        latest = latest_nessus_scan(ctx, self.project.slug, self.sub.pk)
+        self.assertEqual((latest["enabled"], latest["configured"], latest["run"]["id"]), (True, True, out["id"]))
+        from agentapi.services import ApiError, stop_nessus_scan
+        stopped = stop_nessus_scan(ctx, self.project.slug, out["id"])
+        self.assertEqual(stopped["status"], "stopped")
+        with self.assertRaises(ApiError) as caught:
+            request_nessus_scan(ctx, self.project.slug, 999999)
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_the_queue_is_wired_into_the_worker_and_status(self):
+        entry = (__import__("pathlib").Path(__file__).resolve().parents[2] / "web" / "celery-entrypoint.sh").read_text()
+        self.assertIn("nessus_queue", entry.split("classic_queues+=")[1].splitlines()[0])
+        from agentapi import system_status
+        self.assertIn("nessus_queue", system_status.QUEUES)
+        from cvengine.celery import app
+        import cveFeed.tasks  # noqa: F401
+        self.assertEqual(app.tasks["nessus_tick"].queue, "nessus_queue")
+        from cveFeed.scan_control import PAUSE_EXEMPT_TASKS
+        self.assertIn("nessus_tick", PAUSE_EXEMPT_TASKS)
+        from django_celery_beat.models import PeriodicTask
+        task = PeriodicTask.objects.get(name="cvengine-nessus-poll")
+        self.assertEqual((task.task, task.queue, task.enabled), ("nessus_tick", "nessus_queue", True))

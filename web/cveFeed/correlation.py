@@ -1734,6 +1734,8 @@ DIFFERENT_PRODUCT = 'Closed automatically: different product'
 SCRIPT_READ = 'Closed automatically: fresh script read'
 # CVEMatch.source of an OpenVAS NVT result (cveFeed.openvas_scan.SOURCE): reported by a test of the product, not correlated from its name
 OPENVAS_SOURCE = 'openvas'
+# CVEMatch.source of a Nessus plugin result (cveFeed.nessus_scan.SOURCE): reported by a plugin that tested or read the product itself
+NESSUS_SOURCE = 'nessus'
 # the first wording of the same closure ("invalid product correlation") is still on rows closed before it was reworded: it is read the same
 # a service feature the CVE needs is not offered by the host (cveFeed.service_features: HTTP/2 for the nginx HTTP/2 module flaws)
 PRECONDITION_CLOSED = 'Closed automatically: precondition not met'
@@ -1866,7 +1868,7 @@ def invalid_identity_reason(match):
         # Not a name match either (runtime: cveFeed.version_sources, the same for a language runtime): the CVE's own affected entry names the Java runtime (java_runtime.is_runtime_item) and the host's runtime was
         # read or is unknown; the stored name is the fixed "Java runtime", which no advisory spells, so a name comparison would close every one
         return ''
-    if match.source == OPENVAS_SOURCE:
+    if match.source in (OPENVAS_SOURCE, NESSUS_SOURCE):
         # Not a correlation: the NVT that reported the CVE tested this product on this port itself, whatever its confidence. Its stored
         # name is the NVT and port ("OpenVAS NVT <oid> on 22/tcp"), never an advisory product, so a name comparison would close every
         # OpenVAS match below a hard QoD as "different product" (#414). Its quality of detection is weighed by triage instead.

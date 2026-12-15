@@ -101,6 +101,8 @@ def _cve_id(match):
 def _product_key(match):
     """The known product (a key of cveFeed.distro.PACKAGES) the match is about, or ''."""
     ev = _ev(match)
+    if match.source == 'nessus':
+        return ''
     if match.source == 'openvas':
         found = _CPE.match(str(ev.get('cpe') or ''))
         if found:
@@ -121,6 +123,8 @@ def _label(match, key):
     if key:
         return _LABELS[key]
     ev = _ev(match)
+    if match.source == 'nessus':
+        return _plain(ev.get('plugin_name')) or 'the Nessus plugin'
     if match.source == 'openvas':
         return _plain(ev.get('product')) or 'the product the advisory names'
     from cveFeed.detection import _libraries, library_key
@@ -132,6 +136,8 @@ def _label(match, key):
 
 def _version(match):
     ev = _ev(match)
+    if match.source == 'nessus':
+        return confirm_guide._version(match.matched_version)
     if match.source == 'openvas':
         return confirm_guide._version(ev.get('installed_version'))
     return confirm_guide._version(match.matched_version)
@@ -573,6 +579,14 @@ def _assessment(match, family, key, package):
         return _windows_assessment(match)
     if match.source == 'bundled':
         return _bundled_assessment(match)
+    if match.source == 'nessus':
+        plugin = _plain(ev.get('plugin_name'), 120) or 'The Nessus plugin'
+        if ev.get('confirmed') or match.template_result == 'vulnerable':
+            return ('nessus_confirmed', CONFIRMED, f'Nessus plugin "{plugin}" tested the host and reported the flaw directly. Confirmed by a '
+                                                    'security scanner check.')
+        return ('nessus_version', NOT_CONFIRMED, f'Nessus plugin "{plugin}" reported this from a version or configuration read, not a direct '
+                                                  'test of the flaw. A patched or backported host can still match. Not confirmed: nothing tested '
+                                                  'for the flaw itself.')
     if match.source == 'openvas':
         qod = _qod(ev)
         quality = f' (quality of detection {qod}%)' if qod is not None else ''
@@ -620,7 +634,12 @@ def _found(match, family, key, label, version):
     cve_id = _cve_id(match) or 'This CVE'
     on = f' on {FAMILIES[family]["label"]}' if family else ''
     named = f'{label} {version}'.strip() if version else label
-    if match.source == 'openvas':
+    if match.source == 'nessus':
+        port_label = confirm_guide._quote(str(ev.get('port') or ''), 20)
+        plugin = _plain(ev.get('plugin_name'), 120) or _plain(match.matched_product) or 'the Nessus plugin'
+        where = f' on port {port_label}' if port_label else ''
+        head = f'Nessus plugin "{plugin}" reported {cve_id}{where}.'
+    elif match.source == 'openvas':
         port = _PORT.match(str(ev.get('port') or ''))
         where = f' on port {port.group(1)}/{port.group(2)}' if port else ''
         if ev.get('reference_check'):
@@ -814,9 +833,13 @@ def _other_steps(match, basis, label, cve_id):
     if basis == 'tls_check':
         return [_step('Change the TLS configuration of the service on that port (turn off the protocol, cipher or renegotiation the test names), '
                       'or update its TLS library, then mark the match fixed: cvENGINE runs the same test again to verify (Retest).')]
-    if basis in ('template', 'validation_hit', 'openvas_confirmed'):
+    if basis in ('template', 'validation_hit', 'openvas_confirmed', 'nessus_confirmed'):
         return [_step(f'Apply the fix for {label} (the vendor\'s fixed release, or the distribution\'s fixed package), then mark the match fixed: '
                       'cvENGINE runs the check that found it again to verify (Retest).')]
+    if basis == 'nessus_version':
+        return [_step(f'Read the installed version of {label} on the host itself (its own version command, the installed package, or the '
+                      'fixed release the Nessus plugin names) and compare it with the fixed version. A distribution backport can keep the old '
+                      'version while closing the flaw; the package changelog decides.')]
     if basis == 'generic_check':
         return [_step(f'Check whether this host runs the product {cve_id or "the advisory"} is about. The OpenVAS check only saw a behaviour '
                       'several vendors share. If the host does not run it, close the match as a false positive and say what it runs.')]
@@ -837,9 +860,14 @@ def _outcomes(basis, family, package, cve_id, fix):
                              + ': still affected. Install the update, then close the match as fixed.'),
                 'cant_tell': ('Neither the changelog nor a pending update names it, or the package is not installed: the server may be built '
                               'from source or run in a container. Read the version by hand ("Confirm it yourself"), and leave the match open.')}
-    if basis in ('template', 'tls_check', 'validation_hit', 'openvas_confirmed'):
+    if basis in ('template', 'tls_check', 'validation_hit', 'openvas_confirmed', 'nessus_confirmed'):
         return {'fixed': 'After the fix, the check no longer reproduces it: close the match as fixed (Retest verifies it).',
                 'affected': 'The check still reproduces it: still affected.', 'cant_tell': 'The check cannot reach the host: test it from inside.'}
+    if basis == 'nessus_version':
+        return {'fixed': 'The installed build on the host is the fixed release, or the package changelog names the CVE: close the match as fixed '
+                         '(or as a false positive when the host never had the flaw).',
+                'affected': 'The installed version is below the fixed release and the package carries no backported fix: still affected.',
+                'cant_tell': 'The installed version cannot be read: leave the match open and ask the host owner.'}
     return {'fixed': 'The version on the host is the fixed release or newer: close the match as fixed, or as a false positive.',
             'affected': 'The version on the host is inside the affected range and nothing else rules it out: still affected.',
             'cant_tell': 'The version cannot be read: leave the match open and ask the host owner.'}

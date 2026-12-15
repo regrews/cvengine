@@ -16,6 +16,7 @@ import {
   toast,
 } from "/staticfiles/cve/ui.js";
 import { openvasPanel } from "/staticfiles/cve/openvas-panel.js";
+import { nessusPanel } from "/staticfiles/cve/nessus-panel.js";
 import { watchdogPanel } from "/staticfiles/cve/watchdog-panel.js";
 
 import { legacyAdminTarget } from "/staticfiles/cve/admin-legacy-logic.js";
@@ -1099,6 +1100,7 @@ async function healthTab(panel) {
   if (me.is_superuser) defs.health = { label: "Scheduler detail", open: healthTab };
   if (me.is_superuser) defs.watchdog = { label: "Watchdog", open: watchdogPanel };
   defs.openvas = { label: "OpenVAS", open: openvasPanel };
+  if (me.is_superuser) defs.nessus = { label: "Nessus", open: nessusPanel };
   defs.audit = { label: "Audit log", open: auditTab };
   defs.activity = { label: "Activity and errors", open: activityTab };
   document.getElementById("admin-sub").textContent = me.is_superuser

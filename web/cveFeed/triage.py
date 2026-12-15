@@ -92,6 +92,8 @@ def hard_evidence(kind, facts):
                 quality = ', '.join(str(x) for x in (f'QoD {facts["check_qod"]}' if facts.get('check_qod') is not None else '',
                                                      facts.get('check_qod_type') or '') if x)
                 raise_to('confirmed', 'an OpenVAS check' + (f' ({quality})' if quality else '') + ' confirmed it on this host')
+            elif facts.get('checked_by') == 'nessus':
+                raise_to('confirmed', 'a Nessus check confirmed it on this host')
             else:
                 raise_to('confirmed', 'a nuclei template check matched this host')
         if facts.get('distro_status') == 'vulnerable':
@@ -542,6 +544,11 @@ def describe_cve_match(m):
         if facts['template_result'] == 'vulnerable':
             facts['checked_by'] = 'openvas'
             facts['check_qod'], facts['check_qod_type'] = scanner.get('qod'), scanner.get('qod_type') or ''
+    nessus = nessus_brief(m, evidence, names)
+    if nessus:
+        payload['nessus'] = nessus
+        if facts['template_result'] == 'vulnerable' and nessus.get('confirmed'):
+            facts['checked_by'] = 'nessus'
     preconditions = precondition_brief(m, evidence, names)
     if preconditions:
         # the service features the advisory says the flaw needs, and what the host's readings say of each (cveFeed.service_features): a feature that
@@ -555,6 +562,7 @@ def describe_cve_match(m):
               **({'preconditions': facts['preconditions']} if preconditions else {}),  # a new reading of a needed feature asks again
               **({'library': hashlib.sha1(json.dumps(library, sort_keys=True).encode()).hexdigest()[:16]} if library else {}),
               **({'openvas': [scanner.get('qod'), scanner.get('qod_type'), scanner.get('fixed_version', '')]} if scanner else {}),
+              **({'nessus': [nessus.get('plugin'), nessus.get('confirmed', False)]} if nessus else {}),
               'intelligence': hashlib.sha1(json.dumps([cve.affected, cve.cvss, cve.kev, cve.epss_reached, cve.exploit_db,
                                                        cve.original_description or cve.summary], sort_keys=True, default=str).encode()).hexdigest()[:16]}
     cvss = cve.cvss
@@ -621,6 +629,25 @@ def openvas_brief(m, evidence, names=()):
     fix_note = _scanner_fix_note(evidence.get('installed_version'), evidence.get('fixed_version'))
     if fix_note:
         out['scanner_fix'] = fix_note
+    return {k: v for k, v in out.items() if v not in (None, '')}
+
+
+NESSUS_RESULT_LIMIT = 600  # how much of a Nessus plugin's output a prompt quotes
+
+
+def nessus_brief(m, evidence, names=()):
+    """What the Nessus plugin behind a match reported (cveFeed.nessus_scan.apply_observations), for the prompt: its plugin id and name,
+    family and type, port, severity, whether the plugin tested the host directly and the start of its output. Empty for any other match."""
+    if getattr(m, 'source', '') != 'nessus' or not isinstance(evidence, dict):
+        return {}
+    out = {'plugin': _s(evidence.get('plugin_id'), 20), 'name': _prose(evidence.get('plugin_name'), 200, names),
+           'family': _s(evidence.get('plugin_family'), 120, names), 'type': _s(evidence.get('plugin_type'), 30),
+           'port': _s(evidence.get('port'), 20), 'severity': evidence.get('severity') if isinstance(evidence.get('severity'), int) else None,
+           'confirmed': bool(evidence.get('confirmed')),
+           'result': _s(redact_text(evidence.get('result') or ''), NESSUS_RESULT_LIMIT, names)}
+    if not out['confirmed']:
+        out['tested'] = ('a version or configuration read, not a direct test of the flaw: a patched or backported host can still match, so '
+                         'whether the installed build is affected is the question')
     return {k: v for k, v in out.items() if v not in (None, '')}
 
 

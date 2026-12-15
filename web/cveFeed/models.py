@@ -2766,6 +2766,67 @@ class OpenvasRun(models.Model):
         return f"OpenVAS run {self.pk} ({self.status})"
 
 
+class NessusSettings(models.Model):
+    """Single-row configuration of the optional Nessus Professional integration (cveFeed.nessus_scan). Nessus Professional does not
+    expose its scan-management API to API keys, so cvENGINE talks to the same session API the Nessus web interface uses: a session
+    token from POST /session plus the ``X-API-Token`` value the interface sends (``nessus6.js``'s ``_Utils.getApiToken``). The
+    password is encrypted like every other stored secret and never returned by any read."""
+
+    DEFAULT_UI_API_TOKEN = "22a45aba-b71e-45d9-a7e2-147cb7036dc9"
+    DEFAULT_TEMPLATE_UUID = "731a8e52-3ea6-a291-ec0a-d2ff0619c19d7bd788d6be818b65"  # Nessus "Basic Network Scan"
+
+    enabled = models.BooleanField(default=False)
+    base_url = models.CharField(max_length=300, blank=True, default="")
+    username = models.CharField(max_length=128, blank=True, default="")
+    password = EncryptedCharField(max_length=ENCRYPTED_COLUMN_LENGTH, blank=True, default="")
+    verify_tls = models.BooleanField(default=True)
+    ui_api_token = models.CharField(max_length=128, blank=True, default=DEFAULT_UI_API_TOKEN)
+    template_uuid = models.CharField(max_length=100, blank=True, default=DEFAULT_TEMPLATE_UUID)
+    folder_id = models.IntegerField(default=3)
+    scan_name_template = models.CharField(max_length=120, blank=True, default="cvENGINE - {project}")
+    max_hours = models.PositiveSmallIntegerField(default=4)
+    state = models.JSONField(default=dict, blank=True)  # last connection test: {checked_at, ok, version, license, error}
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey("auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+
+    @classmethod
+    def current(cls):
+        return cls.objects.first() or cls.objects.create()
+
+    def __str__(self):
+        return f"Nessus integration ({'on' if self.enabled else 'off'})"
+
+
+class NessusRun(models.Model):
+    """One on-demand Nessus scan cvENGINE started for the hosts of a project. At most one is ``running`` at a time (the constraint),
+    which keeps a Nessus Professional license's concurrency limit respected; other requests wait in ``queued``. ``hosts`` maps the
+    vetted numeric address given to Nessus to the host name whose findings the import stores under."""
+
+    STATUSES = ("queued", "running", "done", "failed", "stopped")
+    project = models.ForeignKey("dashboard.Project", on_delete=models.CASCADE, related_name="nessus_runs")
+    status = models.CharField(max_length=10, default="queued")
+    hosts = models.JSONField(default=dict, blank=True)  # {numeric address: host name}
+    scan_name = models.CharField(max_length=200, blank=True, default="")
+    nessus_scan_id = models.IntegerField(null=True, blank=True)
+    nessus_scan_uuid = models.CharField(max_length=100, blank=True, default="")
+    nessus_status = models.CharField(max_length=30, blank=True, default="")
+    progress = models.IntegerField(default=0)
+    summary = models.JSONField(default=dict, blank=True)
+    error = models.CharField(max_length=300, blank=True, default="")
+    requested_by = models.ForeignKey("auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["status"], condition=models.Q(status="running"), name="uniq_nessusrun_one_running")]
+        ordering = ["-id"]
+        indexes = [models.Index(fields=["project", "-id"], name="nessusrun_proj_id_idx"), models.Index(fields=["status", "id"], name="nessusrun_status_idx")]
+
+    def __str__(self):
+        return f"Nessus run {self.pk} ({self.status})"
+
+
 class Supplier(models.Model):
     """A third party a project depends on and cannot fix for itself (cveFeed.supplier_scan). It is NOT an owned host: it never becomes a
     target, host or scan input, and nothing the owned-asset flows do (discovery, port scans, assessments, remediation, SLA clocks, stats)

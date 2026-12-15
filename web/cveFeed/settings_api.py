@@ -11,7 +11,7 @@ import re
 from django.http import FileResponse, Http404, JsonResponse
 from django.http.response import HttpResponseBase
 
-from cveFeed import egress_proxy, mailer, openvas_admin, seed_admin, tailscale_admin
+from cveFeed import egress_proxy, mailer, nessus_admin, openvas_admin, seed_admin, tailscale_admin
 from cvengine import ai_prompts
 from cvengine.ai_profiles import (KEEP_ALIVE_PATTERN, NUMBER_SETTINGS, REASONING_CHOICES, SETTING_APPLIES, SETTING_ENV, STRUCTURED_MODES, AIRuntime, same_service)
 from dashboard.models import AIProviderSettings, ChaosAPIKey
@@ -1513,6 +1513,9 @@ ROUTES = [
     ('PUT', r'openvas/projects/(?P<project_id>\d+)', lambda r, project_id, **k: openvas_admin.project_put(r, project_id)),
     ('GET', r'openvas/projects/(?P<project_id>\d+)/queue', lambda r, project_id, **k: openvas_admin.project_queue(r, project_id)),
     ('DELETE', r'openvas/projects/(?P<project_id>\d+)', lambda r, project_id, **k: openvas_admin.project_delete(r, project_id)),
+    ('GET', r'nessus', lambda r, **k: nessus_admin.nessus_get(r)), ('PUT', r'nessus', lambda r, **k: nessus_admin.nessus_put(r)),
+    ('POST', r'nessus/test', lambda r, **k: nessus_admin.nessus_test(r)),
+    ('POST', r'nessus/runs/(?P<run_id>\d+)/stop', lambda r, run_id, **k: nessus_admin.run_stop(r, int(run_id))),
     ('GET', r'ip_allowlist', lambda r, **k: ip_allowlist_get(r)), ('PUT', r'ip_allowlist', lambda r, **k: ip_allowlist_put(r)),
     ('POST', r'ip_allowlist/entries', lambda r, **k: ip_allowlist_entry_create(r)),
     ('DELETE', r'ip_allowlist/entries/(?P<entry_id>\d+)', lambda r, entry_id, **k: ip_allowlist_entry_delete(r, int(entry_id))),

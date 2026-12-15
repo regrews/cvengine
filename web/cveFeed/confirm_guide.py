@@ -32,7 +32,7 @@ _OID = re.compile(r'^[0-9]+(\.[0-9]+){3,40}\Z')
 _PURL = re.compile(r'^pkg:([a-z0-9.+-]{1,20})/([A-Za-z0-9._~%@/+-]{1,200})@([A-Za-z0-9._~%+:-]{1,80})(?:[?#][^\n]*)?\Z')
 # the template id prefix of a result another tester recorded on a match (OpenVAS, testssl.sh): not a nuclei template. Our own constant, so a
 # change in templategen cannot break this module
-OTHER_TESTERS = re.compile(r'^(?:openvas|testssl):')
+OTHER_TESTERS = re.compile(r'^(?:openvas|nessus|testssl):')
 
 # testssl.sh test id -> its own option for running only that test (testssl.sh 3.x)
 TESTSSL_FLAGS = {'heartbleed': '--heartbleed', 'CCS': '--ccs-injection', 'ticketbleed': '--ticketbleed', 'ROBOT': '--robot',
@@ -829,6 +829,45 @@ def _tls(match, cve, strategy, host):
                    'or update the TLS library, then run Validate now.'}
 
 
+def _nessus(match, cve, strategy, host):
+    ev = match.evidence if isinstance(match.evidence, dict) else {}
+    port = _quote(ev.get('port'), 40)
+    plugin = _quote(ev.get('plugin_name') or 'Nessus plugin', 200)
+    look_for = []
+    if ev.get('plugin_id'):
+        look_for.append({'label': 'Nessus plugin id', 'text': _quote(ev.get('plugin_id'), 20)})
+    if ev.get('plugin_name'):
+        look_for.append({'label': 'Plugin name (Nessus text)', 'quote': plugin})
+    if ev.get('plugin_family'):
+        look_for.append({'label': 'Plugin family', 'quote': _quote(ev.get('plugin_family'), 120)})
+    if ev.get('port'):
+        look_for.append({'label': 'Host and port (as Nessus reported it)', 'quote': f'{host} {port}'.strip()})
+    if ev.get('severity') is not None:
+        look_for.append({'label': 'Nessus severity', 'text': _quote(ev.get('severity'), 10)})
+    if ev.get('result'):
+        look_for.append({'label': 'What Nessus reported (seen on the host)', 'quote': _quote(ev.get('result'), 400)})
+    confirmed = bool(ev.get('confirmed')) or str(match.template_result or '') == 'vulnerable'
+    if confirmed:
+        steps = [_step('Check the plugin output on the host', 'A remote plugin that saw the flaw answer is strong evidence. Re-run the same '
+                       'check (an nmap service/version scan or the plugin\'s own read-only probe) and compare with the plugin output above.'),
+                 _step('Or look at the result in Nessus', 'Scans > the scan > Vulnerabilities: the plugin output and solution are shown for this host.', run_in='browser')]
+        affected = 'A new Nessus scan reports the same plugin with the flaw still present: affected.'
+    else:
+        steps = [_step('What an outside check could not see', 'This plugin read a version or configuration; a distribution backport or a vendor '
+                       'fix can leave the version unchanged while closing the flaw. Read the installed package or build on the host and compare it '
+                       'with the fixed version the plugin names.'),
+                 _step('Or look at the result in Nessus', 'Scans > the scan > Vulnerabilities: the plugin output and solution are shown for this host.', run_in='browser')]
+        affected = 'The installed version or build on the host is below the fixed version the plugin names: affected.'
+    return {'class': 'nessus', 'class_label': 'Nessus result', 'headline': f'Confirm {cve.cve_id} on {host}',
+            'where': [{'label': 'Host and port (as Nessus reported it)', 'quote': f'{host} {port}'.strip()}], 'look_for': look_for,
+            'steps': steps,
+            'verdict': {'fixed': '', 'affected': affected, 'not_affected': 'A new scan no longer reports the plugin, or the host runs the fixed '
+                                                                        'version: not affected.',
+                        'cant_tell': 'The check needs credentials or access the scan did not have: run it on the host.'},
+            'precondition': _precondition(cve, strategy), 'local': [],
+            'fix': 'Apply the vendor fix the Nessus result names, then scan the host again.'}
+
+
 def _openvas(match, cve, strategy, host):
     ev = match.evidence if isinstance(match.evidence, dict) else {}
     oid = str(ev.get('oid') or '')
@@ -1039,6 +1078,8 @@ def match_guide(match):
         guide = _tls(match, cve, strategy, host)
     elif source == 'openvas':
         guide = _openvas(match, cve, strategy, host)
+    elif source == 'nessus':
+        guide = _nessus(match, cve, strategy, host)
     elif source == 'host':
         guide = _host_reported(match, cve, strategy, host)
     elif source == 'java':
