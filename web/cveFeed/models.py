@@ -2783,6 +2783,9 @@ class NessusSettings(models.Model):
     ui_api_token = models.CharField(max_length=128, blank=True, default=DEFAULT_UI_API_TOKEN)
     template_uuid = models.CharField(max_length=100, blank=True, default=DEFAULT_TEMPLATE_UUID)
     folder_id = models.IntegerField(default=3)
+    # A saved Nessus policy (an Advanced Scan, say) to scan with instead of ``template_uuid``; its template uuid is looked up per scan.
+    policy_id = models.IntegerField(null=True, blank=True)
+    policy_name = models.CharField(max_length=200, blank=True, default="")
     scan_name_template = models.CharField(max_length=120, blank=True, default="cvENGINE - {project}")
     max_hours = models.PositiveSmallIntegerField(default=4)
     state = models.JSONField(default=dict, blank=True)  # last connection test: {checked_at, ok, version, license, error}

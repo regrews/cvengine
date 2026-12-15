@@ -150,6 +150,29 @@ class NessusClient:
                 out.append({"uuid": str(template["uuid"])[:100], "title": str(template.get("title") or "")[:120]})
         return out
 
+    def policies(self):
+        """The user-defined scan policies (Nessus > Policies): id, name, the template they are built on and its title."""
+        data = self._json("GET", "/policies")
+        out = []
+        for policy in (data.get("policies") if isinstance(data, dict) else None) or []:
+            if not isinstance(policy, dict) or policy.get("id") in (None, "") or not policy.get("template_uuid"):
+                continue
+            try:
+                policy_id = int(policy["id"])
+            except (TypeError, ValueError):
+                continue
+            out.append({"id": policy_id, "name": str(policy.get("name") or "")[:200],
+                        "template_uuid": str(policy["template_uuid"])[:100],
+                        "description": str(policy.get("description") or "")[:300]})
+        return out
+
+    def policy(self, policy_id):
+        """The policy with this id, or ``NessusError`` when Nessus no longer has it."""
+        for policy in self.policies():
+            if policy["id"] == int(policy_id):
+                return policy
+        raise NessusError(f"the Nessus policy #{int(policy_id)} was not found: choose another one in Administration > Nessus")
+
     # --- scans -----------------------------------------------------------------------------------------------------------------
 
     def list_scans(self):
@@ -157,19 +180,25 @@ class NessusClient:
         scans = data.get("scans") if isinstance(data, dict) else None
         return scans if isinstance(scans, list) else []
 
-    def create_scan(self, name, targets, template_uuid=BASIC_NETWORK_TEMPLATE, folder_id=3):
+    def create_scan(self, name, targets, template_uuid=BASIC_NETWORK_TEMPLATE, folder_id=3, policy_id=None):
+        """Create (not launch) a scan of ``targets``. With ``policy_id`` the scan runs with that saved policy (an Advanced Scan
+        policy, say): Nessus wants the policy's own template uuid next to it, so it is looked up and ``template_uuid`` is ignored.
+        Only the targets given here are scanned; a policy carries no targets."""
         targets = [str(t).strip() for t in targets if str(t).strip()]
         if not targets:
             raise NessusError("a Nessus scan needs at least one target address")
-        body = {
-            "uuid": template_uuid or BASIC_NETWORK_TEMPLATE,
-            "settings": {
-                "name": str(name)[:200],
-                "folder_id": int(folder_id) if str(folder_id).isdigit() else 3,
-                "text_targets": ",".join(targets),
-                "description": "cvENGINE managed scan",
-            },
+        settings = {
+            "name": str(name)[:200],
+            "folder_id": int(folder_id) if str(folder_id).isdigit() else 3,
+            "text_targets": ",".join(targets),
+            "description": "cvENGINE managed scan",
         }
+        uuid = template_uuid or BASIC_NETWORK_TEMPLATE
+        if policy_id:
+            policy = self.policy(policy_id)
+            uuid = policy["template_uuid"]
+            settings["policy_id"] = policy["id"]
+        body = {"uuid": uuid, "settings": settings}
         data = self._json("POST", "/scans", body, timeout=60)
         scan = data.get("scan") if isinstance(data, dict) else None
         if not isinstance(scan, dict) or scan.get("id") in (None, ""):
@@ -240,4 +269,8 @@ def probe(row):
     with NessusClient(row.base_url, row.username, row.password, verify_tls=row.verify_tls, ui_api_token=row.ui_api_token) as client:
         info = client.server_properties()
         info["templates"] = client.templates()[:100]
+        try:
+            info["policies"] = [{k: p[k] for k in ("id", "name", "template_uuid")} for p in client.policies()[:200]]
+        except NessusError:
+            info["policies"] = []
         return info

@@ -30,6 +30,8 @@ def _settings_dict(row):
         "ui_api_token": row.ui_api_token,
         "template_uuid": row.template_uuid,
         "folder_id": row.folder_id,
+        "policy_id": row.policy_id,
+        "policy_name": row.policy_name,
         "scan_name_template": row.scan_name_template,
         "max_hours": row.max_hours,
         "state": state,
@@ -125,6 +127,12 @@ def nessus_put(request):
     row.ui_api_token = token
     row.template_uuid = _text(data, "template_uuid", row.template_uuid, 100) or nessus_client.BASIC_NETWORK_TEMPLATE
     row.folder_id = _int(data, "folder_id", row.folder_id, 1, 2_147_483_647)
+    if "policy_id" in data:
+        if data["policy_id"] in (None, "", 0):
+            row.policy_id, row.policy_name = None, ""
+        else:
+            row.policy_id = _int(data, "policy_id", row.policy_id, 1, 2_147_483_647)
+            row.policy_name = _text(data, "policy_name", "", 200)
     row.scan_name_template = _text(data, "scan_name_template", row.scan_name_template, 120) or "cvENGINE - {project}"
     row.max_hours = _int(data, "max_hours", row.max_hours, 1, 24)
     row.enabled = _bool(data, "enabled", row.enabled)
@@ -148,7 +156,13 @@ def nessus_test(request):
         state.update({"ok": True, "version": info.get("version", ""), "build": info.get("build", ""),
                       "license_type": info.get("license_type", ""), "license_name": info.get("license_name", ""),
                       "scan_api": info.get("scan_api", False), "templates": info.get("templates", []),
-                      "template_found": any(t.get("uuid") == row.template_uuid for t in info.get("templates", []))})
+                      "template_found": any(t.get("uuid") == row.template_uuid for t in info.get("templates", [])),
+                      "policies": info.get("policies", [])})
+        if row.policy_id:
+            match = next((p for p in state["policies"] if p.get("id") == row.policy_id), None)
+            state["policy_found"] = match is not None
+            if match and match.get("name") and match["name"] != row.policy_name:
+                row.policy_name = match["name"][:200]
         error = ""
     except nessus_client.NessusError as exc:
         error = exc.message
@@ -157,7 +171,7 @@ def nessus_test(request):
         error = f"connection test failed ({type(exc).__name__})"
         state["error"] = error
     row.state = state
-    row.save(update_fields=["state", "updated_at"])
+    row.save(update_fields=["state", "policy_name", "updated_at"])
     audit(request.user, "nessus.test", "nessus", ok=state.get("ok", False), error=error)
     return {"ok": state.get("ok", False), "error": error, "state": state, "settings": _settings_dict(row)}
 

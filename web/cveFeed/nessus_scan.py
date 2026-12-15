@@ -582,7 +582,7 @@ def _start_queued(run, row):
     client = _client(row)
     try:
         created = client.create_scan(run.scan_name or f"cvENGINE - {run.project.slug}", list((run.hosts or {}).keys()),
-                                     template_uuid=row.template_uuid, folder_id=row.folder_id)
+                                     template_uuid=row.template_uuid, folder_id=row.folder_id, policy_id=row.policy_id)
         run.nessus_scan_id = created["id"]
         run.nessus_scan_uuid = created.get("uuid") or ""
         run.started_at = timezone.now()

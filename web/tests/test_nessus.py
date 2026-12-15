@@ -118,6 +118,52 @@ class ClientTests(SimpleTestCase):
             self.assertNotIn("super-secret", str(caught.exception))
 
 
+    def test_a_chosen_policy_scans_with_its_own_template_and_only_the_given_targets(self):
+        calls = []
+        advanced = "ad629e16-03b6-8c1d-cef6-ef8c9dd3c658d24bd260ef5f9e66"
+
+        def fake_request(method, url, json=None, headers=None, timeout=None):
+            calls.append((method, url, json))
+            if url.endswith("/session"):
+                return FakeResponse(200, {"token": "abc123"})
+            if url.endswith("/policies"):
+                return FakeResponse(200, {"policies": [{"id": 5, "name": "cw_internet", "template_uuid": advanced, "description": "d"},
+                                                       {"id": "x", "name": "broken", "template_uuid": advanced},
+                                                       {"id": 6, "name": "no template"}]})
+            if url.endswith("/scans") and method == "POST":
+                return FakeResponse(200, {"scan": {"id": 42, "uuid": "u-42", "name": "n"}})
+            return FakeResponse(200, {})
+
+        with mock.patch.object(nessus_client.requests.Session, "request", side_effect=fake_request):
+            with nessus_client.NessusClient("https://nessus.test:8834", "gork", "pw", verify_tls=False) as client:
+                self.assertEqual([p["id"] for p in client.policies()], [5])
+                client.create_scan("n", ["93.184.216.5"], template_uuid=nessus_client.BASIC_NETWORK_TEMPLATE, policy_id=5)
+                with self.assertRaises(nessus_client.NessusError) as caught:
+                    client.create_scan("n", ["93.184.216.5"], policy_id=99)
+                self.assertIn("#99 was not found", caught.exception.message)
+        creates = [c for c in calls if c[0] == "POST" and c[1].endswith("/scans")]
+        self.assertEqual(len(creates), 1)  # the missing policy never creates a scan
+        body = creates[0][2]
+        self.assertEqual((body["uuid"], body["settings"]["policy_id"], body["settings"]["text_targets"]), (advanced, 5, "93.184.216.5"))
+
+    def test_without_a_policy_the_template_is_used(self):
+        calls = []
+
+        def fake_request(method, url, json=None, headers=None, timeout=None):
+            calls.append((method, url, json))
+            if url.endswith("/session"):
+                return FakeResponse(200, {"token": "abc123"})
+            return FakeResponse(200, {"scan": {"id": 43, "uuid": "u-43", "name": "n"}})
+
+        with mock.patch.object(nessus_client.requests.Session, "request", side_effect=fake_request):
+            with nessus_client.NessusClient("https://nessus.test:8834", "gork", "pw", verify_tls=False) as client:
+                client.create_scan("n", ["93.184.216.5"], template_uuid=nessus_client.BASIC_NETWORK_TEMPLATE)
+        self.assertFalse(any(c[1].endswith("/policies") for c in calls))
+        body = next(c[2] for c in calls if c[1].endswith("/scans"))
+        self.assertEqual(body["uuid"], nessus_client.BASIC_NETWORK_TEMPLATE)
+        self.assertNotIn("policy_id", body["settings"])
+
+
 class ParserTests(SimpleTestCase):
     def test_parses_attributes_and_fields_and_skips_info(self):
         parsed = nessus_scan.parse_report(xml_report("93.184.216.5", [HARD_ITEM, SOFT_ITEM, INFO_ITEM]))
@@ -174,8 +220,9 @@ class FakeClient:
     def close(self):
         pass
 
-    def create_scan(self, name, targets, template_uuid=None, folder_id=None):
+    def create_scan(self, name, targets, template_uuid=None, folder_id=None, policy_id=None):
         self.created.append((name, list(targets), template_uuid, folder_id))
+        self.policy_ids = getattr(self, "policy_ids", []) + [policy_id]
         return {"id": 44, "uuid": "u-44", "name": name}
 
     def launch_scan(self, scan_id):
@@ -238,6 +285,7 @@ class RequestAndTickTests(Fixture, TestCase):
         run.refresh_from_db()
         self.assertEqual((run.status, run.nessus_scan_id, run.nessus_scan_uuid, run.nessus_status), ("running", 44, "u-44", "running"))
         self.assertEqual(starter.created[0][1], ["93.184.216.5"])
+        self.assertEqual(starter.policy_ids, [None])
         self.assertEqual(starter.launched, [44])
         self.assertEqual(starter.deleted, [])  # never deleted while it is still running
         # a poll while still running must not delete the scan either
@@ -354,6 +402,36 @@ class SettingsAndApiTests(Fixture, TestCase):
         row.refresh_from_db()
         self.assertEqual((row.password, row.username), ("new-secret-pw", "gork2"))
         self.assertTrue(AuditLog.objects.filter(action__startswith="nessus.").exists())
+
+    def test_the_tick_scans_with_the_chosen_policy(self):
+        row = NessusSettings.current()
+        row.policy_id, row.policy_name = 5, "cw_internet"
+        row.save()
+        nessus_scan.request_scan(self.project, self.sub, user=self.root)
+        starter = FakeClient(status={"status": "running", "progress": 0, "name": "x", "hosts": 0, "scan_end": None})
+        with mock.patch.object(nessus_scan, "_client", return_value=starter):
+            nessus_scan.tick()
+        self.assertEqual(starter.policy_ids, [5])
+
+    def test_policy_is_chosen_cleared_and_checked_by_the_connection_test(self):
+        status, data = send(self.c, "PUT", "nessus", {"policy_id": 5, "policy_name": "cw_internet"})
+        self.assertEqual((status, data["settings"]["policy_id"], data["settings"]["policy_name"]), (200, 5, "cw_internet"))
+        info = {"version": "10.12.1", "templates": [], "policies": [{"id": 5, "name": "cw_internet (renamed)", "template_uuid": "t"}]}
+        with mock.patch.object(nessus_client, "probe", return_value=info):
+            status, data = send(self.c, "POST", "nessus/test", {})
+        self.assertTrue(data["state"]["policy_found"])
+        self.assertEqual(data["settings"]["policy_name"], "cw_internet (renamed)")
+        with mock.patch.object(nessus_client, "probe", return_value=dict(info, policies=[])):
+            status, data = send(self.c, "POST", "nessus/test", {})
+        self.assertFalse(data["state"]["policy_found"])
+        for bad in ({"policy_id": -1}, {"policy_id": "abc"}, {"policy_id": True}):
+            self.assertEqual(send(self.c, "PUT", "nessus", bad)[0], 400, bad)
+        status, data = send(self.c, "PUT", "nessus", {"policy_id": None})
+        self.assertEqual((data["settings"]["policy_id"], data["settings"]["policy_name"]), (None, ""))
+        # leaving policy_id out keeps it
+        send(self.c, "PUT", "nessus", {"policy_id": 7, "policy_name": "x"})
+        status, data = send(self.c, "PUT", "nessus", {"max_hours": 5})
+        self.assertEqual(data["settings"]["policy_id"], 7)
 
     def test_bad_settings_are_refused(self):
         for body in ({"base_url": "ftp://x"}, {"folder_id": 0}, {"max_hours": 99}, {"enabled": "yes"},

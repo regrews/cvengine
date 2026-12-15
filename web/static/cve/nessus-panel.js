@@ -13,6 +13,7 @@ function statusLine(s) {
       if (st.version) parts.push(`Nessus ${st.version}`);
       if (st.license_name) parts.push(st.license_name);
       if (st.template_found === false) parts.push("warning: the configured template was not found in Nessus");
+      if (st.policy_found === false) parts.push("warning: the chosen policy was not found in Nessus");
       line.append(badge("Connected", "success"), " ", parts.join(" · "));
     } else {
       line.append(badge("Connection failed", "fire"), " ", st.error || "unknown error");
@@ -38,6 +39,12 @@ function settingsCard(data, redraw) {
   const token = text(s.ui_api_token || "", { placeholder: "UI X-API-Token (from nessus6.js)" });
   const template = text(s.template_uuid || "", { placeholder: "Template UUID (Basic Network Scan default)" });
   const folder = text(String(s.folder_id ?? 3), { type: "number", min: "1" });
+  const policy = el("select");
+  const known = ((s.state || {}).policies || []).slice();
+  if (s.policy_id && !known.some((p) => p.id === s.policy_id)) known.unshift({ id: s.policy_id, name: s.policy_name || `Policy #${s.policy_id}` });
+  policy.append(el("option", "", "None - use the template above", { value: "" }));
+  for (const p of known) policy.append(el("option", "", `${p.name || "Untitled"} (#${p.id})`, { value: String(p.id) }));
+  policy.value = s.policy_id ? String(s.policy_id) : "";
   const hours = text(String(s.max_hours ?? 4), { type: "number", min: "1", max: "24" });
   const nameTemplate = text(s.scan_name_template || "cvENGINE - {project}", { placeholder: "cvENGINE - {project}" });
   const enabled = el("input", "", null, { type: "checkbox" });
@@ -49,7 +56,8 @@ function settingsCard(data, redraw) {
 
   const form = el("div", "form-grid");
   form.append(field("Nessus URL", url), field("Username", user), field("Password", pass), field("X-API-Token", token, "The value nessus6.js sends in the X-API-Token header. Change it only if the Nessus interface sends a different one."),
-    field("Template UUID", template, "The Nessus scan template used for cvENGINE scans (default: Basic Network Scan)."), field("Folder id", folder, "Nessus folder the temporary scan is created in (default 3, My Scans)."),
+    field("Template UUID", template, "The Nessus scan template used for cvENGINE scans when no policy is chosen (default: Basic Network Scan)."),
+    field("Policy", policy, "A saved Nessus policy (an Advanced Scan, say) to scan with instead of the template. Test the connection to load the list. The policy's own targets are never used."), field("Folder id", folder, "Nessus folder the temporary scan is created in (default 3, My Scans)."),
     field("Time budget (hours)", hours, "A scan still running after this is stopped and the results found so far are imported."), field("Scan name template", nameTemplate, "{project} and {slug} are replaced."));
   card.append(form, enabledLabel, verifyLabel);
 
@@ -60,6 +68,8 @@ function settingsCard(data, redraw) {
       const body = {
         base_url: url.value.trim(), username: user.value.trim(), verify_tls: verify.checked,
         ui_api_token: token.value.trim(), template_uuid: template.value.trim(), folder_id: Number(folder.value || 3),
+        policy_id: policy.value ? Number(policy.value) : null,
+        policy_name: policy.value ? (known.find((p) => String(p.id) === policy.value) || {}).name || "" : "",
         max_hours: Number(hours.value || 4), scan_name_template: nameTemplate.value.trim(), enabled: enabled.checked,
       };
       if (pass.value) body.password = pass.value;

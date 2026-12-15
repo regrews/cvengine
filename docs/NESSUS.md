@@ -14,13 +14,14 @@ An **App Admin** opens **Administration > Nessus** and sets:
 | `Nessus URL` | Base URL of the Nessus web interface, for example `https://nessus.example:8834`. From a Docker install on the same machine use `https://host.docker.internal:8834` when Nessus is published on the host. |
 | `Username`, `Password` | A Nessus account allowed to create, launch, export and delete scans. The password is stored encrypted and never returned by any read. |
 | `X-API-Token` | The value `nessus6.js` sends in the `X-API-Token` header. The default is `22a45aba-b71e-45d9-a7e2-147cb7036dc9`; change it only if the Nessus interface on your version sends a different one. |
-| `Template UUID` | Nessus scan template used for cvENGINE scans. Default: Basic Network Scan (`731a8e52-3ea6-a291-ec0a-d2ff0619c19d7bd788d6be818b65`). |
+| `Template UUID` | Nessus scan template used for cvENGINE scans when no policy is chosen. Default: Basic Network Scan (`731a8e52-3ea6-a291-ec0a-d2ff0619c19d7bd788d6be818b65`). |
+| `Policy` | Optional saved Nessus policy (for example an Advanced Scan built in Nessus > Policies) to scan with instead of the template. The list is loaded by **Test connection**. cvENGINE sends the policy id with the policy's own template uuid; the targets are always the vetted host addresses cvENGINE gives, never any stored in the policy, and credentials kept in the policy stay in Nessus. If the policy is deleted in Nessus, the next scan fails with a clear error and the test shows a warning. |
 | `Folder id` | Nessus folder the temporary scan is created in. Default: 3 (My Scans). |
 | `Time budget (hours)` | A scan still running after this is stopped and the results found so far are imported as a partial scan. Default: 4. |
 | `Scan name template` | Name of the temporary Nessus scan. `{project}` and `{slug}` are replaced. |
 
 Saving these settings is not enough: tick **Enable on-demand Nessus scans**. Use **Test connection** to verify the login and
-that the configured template exists in Nessus.
+that the configured template (and the chosen policy, if any) exists in Nessus.
 
 The integration states the situation plainly on the page: on Nessus Professional 7 and later the licence flag `scan_api` is
 `false`, and calling the scan endpoints with an API key returns `412 API is not available`. The web interface still uses the same
