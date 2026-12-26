@@ -221,7 +221,7 @@ jobs:
         with:
           ref: ${{ env.SYNC_BRANCH }}
           fetch-depth: 0
-      - name: Fast-forward (never a force push: a branch that moved meanwhile waits for the next run)
+      - name: Fast-forward (never a force push; a branch that moved meanwhile waits for the next run)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.merge.outputs.tag }}
