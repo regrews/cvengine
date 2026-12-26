@@ -98,6 +98,9 @@ jobs:
     needs: merge
     if: needs.merge.outputs.test == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write   # a failing shard writes its failed tests to the "Upstream sync blocked" issue (logs need a sign-in, issues do not)
     strategy:
       fail-fast: false
       matrix:
@@ -205,7 +208,27 @@ jobs:
         env:
           DEBUG: '0'
           CVENGINE_TEST_BLOCK_NETWORK: '1'
-        run: python manage.py test --noinput --parallel auto $(python ../scripts/ci_shard.py ${{ matrix.shard }} 4) --durations 15 --module-times
+        run: |
+          set -o pipefail
+          python manage.py test --noinput --parallel auto $(python ../scripts/ci_shard.py ${{ matrix.shard }} 4) --durations 15 --module-times 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: Report failed tests on the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.merge.outputs.tag }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/tests.log"
+          [ -f "$log" ] || echo "the test step did not run (an earlier step failed)" > "$log"
+          failed=$(grep -E '^(ERROR|FAIL): ' "$log" | sort -u | head -n 60 || true)
+          details=$(awk '/^(ERROR|FAIL): /{show=1} /^-{20,}$/{if(show)n++} show' "$log" | grep -vE '^\s*$' | head -n 250 || true)
+          tail_lines=$(tail -n 25 "$log")
+          body=$(printf 'Tests failed (shard %s of 4) for upstream **%s** on `%s`.\n\n**Failed tests**\n```\n%s\n```\n\n<details><summary>Tracebacks (first lines)</summary>\n\n```\n%s\n```\n</details>\n\n**End of the log**\n```\n%s\n```\nRun: %s/%s/actions/runs/%s' \
+                 "$SHARD" "$TAG" "${{ env.SYNC_BRANCH }}" "${failed:-none found}" "${details:0:40000}" "$tail_lines" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'in:title "Upstream sync blocked"' --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync blocked: tests failed for $TAG" --body "$body"; fi
 
   publish:
     name: Fast-forward feat/penty-api
