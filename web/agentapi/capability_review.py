@@ -102,4 +102,15 @@ REVIEW = [
         'POST reviewer/findings/{ref}/verdict', 'POST reviewer/findings/{ref}/refusal', 'POST reviewer/ops/report', 'POST reviewer/usage', 'POST reviewer/jobs/{job_id}/result',
         'POST tokens',
     ]),
+    # Penty fork (regrews/cvengine): the penty_api routes Penty's service user calls, and the on-demand Nessus scan of the project API.
+    ('allow', 'Penty fork: an org admin token of the Penty service user runs work on the targets and hosts Penty already has in scope (Penty checks '
+              'its own project access, scope and exclusions first; the server judges every entry again: inside the target, public addresses only, '
+              'org exclusions); profiles only choose checks among the existing families; nothing raises spend, autonomy or sends credentials', [
+        'POST penty/projects', 'POST penty/targets', 'POST penty/targets/{target_id}/discovery-mode',
+        'POST penty/profiles', 'PUT penty/profiles/{profile_id}', 'DELETE penty/profiles/{profile_id}',
+        'POST penty/scans', 'POST penty/scans/{scan_id}/stop',
+        'POST penty/findings/status', 'POST penty/findings/{kind}/{finding_id}/retest',
+        'POST penty/nessus-scans', 'POST penty/nessus-scans/{run_id}/stop',
+        'POST P/nessus-scans', 'POST P/nessus-scans/{run_id}/stop',
+    ]),
 ]

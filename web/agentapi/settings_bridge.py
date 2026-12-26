@@ -197,6 +197,10 @@ def _only_clears(values):
     return isinstance(values, dict) and bool(values) and all(isinstance(v, dict) and set(v) == {'clear'} and v['clear'] is True for v in values.values())
 AI_PROBE_PER_HOUR = 6
 NOT_EXPOSED[('admin', 'openvas')] = 'the same add-on settings as the openvas entry (settings table).'
+# Penty fork: the Nessus connection (address, user, write-only password, policy) is a person's setup in Administration > Nessus, not an agent's.
+NOT_EXPOSED[('settings', 'nessus')] = 'the Nessus connection holds a password (write-only); a person sets it in Administration > Nessus.'
+NOT_EXPOSED[('settings', 'nessus/test')] = 'the button of the Nessus settings: it logs in to Nessus with the stored password, which a person does in Administration > Nessus.'
+NOT_EXPOSED[('settings', 'nessus/runs/(?P<run_id>\\d+)/stop')] = 'the stop button of the Nessus settings page; an agent stops a scan through the project API (stop_nessus_scan).'
 IDENTITY_ROUTES_NOT_YET = ('users', 'memberships', 'orgs', 'projects')  # people, roles and organizations: a separate slice, owner to say how far an agent may go
 
 

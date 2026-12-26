@@ -619,6 +619,19 @@ A project's email reports are seen by any role in it and created, changed, pause
 
 Each period is sent once: the next slot is claimed before the email is made, a period has one delivery row, a send interrupted part-way is `unknown` and never retried by itself, and a long outage sends only the latest period. A refused address is never retried; a connection failure is retried for the recipients it failed for, after 30 minutes and after 2 hours. Every email carries `List-Unsubscribe` and one-click `List-Unsubscribe-Post` headers and a per-recipient link; using it removes only that address. When the owner can no longer manage the scope, or the last recipient unsubscribes, the report switches itself off and `last_error` says why.
 
+## Penty fork routes
+
+The Penty fork (`regrews/cvengine`) adds the routes Penty's service user calls (`/api/v1/penty/`, an org admin token) and an on-demand Nessus scan
+of the project API. Full reference: [NESSUS.md](NESSUS.md) ("Penty API (fork)") and [PENTY-UPSTREAM-SYNC.md](PENTY-UPSTREAM-SYNC.md).
+
+| Route | What it does |
+|---|---|
+| `GET/POST penty/profiles`, `GET/PUT/DELETE penty/profiles/{id}` | Scan profiles: a discovery mode and the check families a scan runs. |
+| `GET penty/nessus` | Whether Nessus scans can be started: switched on, configured, reachable, the policy, the queue. |
+| `GET/POST penty/nessus-scans`, `GET penty/nessus-scans/{id}`, `POST .../stop`, `GET .../report` | Nessus scans of a target as it is (domain, address, CIDR, range), their state and raw report. |
+| `GET penty/updates` | This server's own update state (installed commit and template release, an update waiting for approval); read only. |
+| `GET/POST projects/{id}/nessus-scans`, `POST .../stop` | The latest on-demand Nessus scan of one inventoried host, start one (`{host_id}`), stop one. |
+
 ## Limits
 
 A domain name is unique within an organization (two organizations may each track the same name, as separate records). A range or CIDR target is capped at 10,000 addresses per call, and a bulk request at 10,000 lines or expanded rows (`CVENGINE_MAX_TARGETS_PER_ADD`). IP, CIDR, and range targets in loopback, link-local, multicast, reserved, or cloud metadata space are refused, along with any range in `CVENGINE_BLOCKED_CIDRS`. Private ranges (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`) need `CVENGINE_ALLOW_PRIVATE_TARGETS=1`, and tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) cannot be added by hand even then: only a connected tailnet imports them ([Tailscale](TAILSCALE.md)). Domain names are checked when they resolve. A search takes at most 15 terms of 200 characters each and 1,000 characters in all. Pasted target text is capped at 2,000,000 characters and each token at 2,048. Notes are cut at 2,000 characters, comments at 4,000, and an exclude or archive reason at 300. A paste or bulk request carries at most 100 `-domain` exclusion lines, checked before any is applied. A bulk request takes up to 50 projects, a delete up to 5,000 ids, a rescan up to 200 hosts, and `register_assets` up to 500 assets. A project administrator can declare a private network internal to the project (`POST projects/{slug}/internal-ranges {cidr, description}`: inside the private space above, at most a /16, never touching loopback, link-local or metadata addresses); addresses inside it may then be added as targets of that project. Hosts and findings inside a declared range carry `internal` (and hosts a `network`), and `?internal=1|0` filters them on `hosts`, `search`, `vulnerabilities` and `findings` (see [Front end](FRONTEND.md#internal-hosts)). Declaring a range does not make it scannable from this server: those targets are never queued for discovery, started by hand, or picked by the work conductor, and every local scanner keeps refusing them. Only a Sentinel deployed inside the network scans them (see [ARCHITECTURE.md](ARCHITECTURE.md#sentinels)).
