@@ -37,6 +37,31 @@ class PentyApiTests(TestCase):
         _, cls.member_token = create_token(cls.member, 'member')
         _, cls.read_only = create_token(cls.admin, 'ro', read_only=True)
 
+    # --- update state (the fork's approval-gated upstream sync, docs/PENTY-UPSTREAM-SYNC.md) ----------------------------------------------
+
+    def test_update_state_says_when_a_newer_commit_waits_and_never_approves(self):
+        from unittest import mock
+        from cveFeed.models import UpdateSettings
+        row = UpdateSettings.current()
+        row.repo, row.branch = 'regrews/cvengine', 'feat/penty-api'
+        row.latest_sha, row.latest_message, row.behind_by = 'b' * 40, 'Merge upstream cvENGINE v1.5.6 into the Penty fork', 3
+        row.save()
+        with mock.patch('cveFeed.updater.installed_sha', return_value='a' * 40):
+            status, data = call(self.read_only, 'GET', API + 'updates')
+        self.assertEqual(status, 200)
+        self.assertTrue(data['available'])
+        self.assertEqual((data['repo'], data['branch'], data['latest']['behind_by']), ('regrews/cvengine', 'feat/penty-api', 3))
+        self.assertIn('v1.5.6', data['latest']['message'])
+        self.assertTrue(data['templates_release'].startswith('v'))
+        self.assertFalse(data['approval_pending'])
+        self.assertEqual(UpdateSettings.current().approved_sha, '')  # reading never approves
+        with mock.patch('cveFeed.updater.installed_sha', return_value='b' * 40):
+            self.assertFalse(call(self.token, 'GET', API + 'updates')[1]['available'])
+        row.dismissed_sha = 'b' * 40
+        row.save()
+        with mock.patch('cveFeed.updater.installed_sha', return_value='a' * 40):
+            self.assertFalse(call(self.token, 'GET', API + 'updates')[1]['available'])
+
     # --- profiles ---------------------------------------------------------------------------------------------------------------------
 
     def test_system_profiles_are_seeded(self):

@@ -32,6 +32,8 @@ def _create_target(r, c, **_):
 
 
 ROUTES = [
+    ('GET', P + r'updates', 'Penty: this server\'s own update state (installed commit and template release, an update waiting for approval, '
+                            'the updater phase); read only, approving stays in Settings > Updates', lambda r, c, **k: penty.update_status(c)),
     ('GET', P + r'nessus', 'Penty: whether Nessus scans can be started (switched on, configured, reachable, policy, queue)',
      lambda r, c, **k: penty.nessus_status(c)),
     ('GET', P + r'nessus-scans', 'Penty: the Nessus scans started with ?external_ref=', lambda r, c, **k: penty.find_nessus_scans(c, r.GET)),

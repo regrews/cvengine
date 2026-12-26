@@ -792,6 +792,34 @@ def nessus_status(ctx):
     }
 
 
+def update_status(ctx):
+    """What Penty shows its administrators about this server's own updates (read only; approving stays in cvENGINE's Settings > Updates):
+    the installed commit and template release, the tracked repository and branch, whether a newer commit waits for approval, and the
+    updater's phase."""
+    from cveFeed import updater
+    from cveFeed.models import UpdateSettings
+    row = UpdateSettings.current()
+    installed = updater.installed_sha()
+    available = bool(row.enabled and row.latest_sha and row.latest_sha != installed and (row.behind_by or 0) > 0
+                     and row.latest_sha != row.dismissed_sha)
+    try:
+        from cvengine_scanner import template_index
+        templates = template_index.load().get('nuclei_templates') or ''
+    except Exception:  # noqa: BLE001 - the library is part of the image; a broken one says nothing here
+        templates = ''
+    phase = updater.shown_phase()
+    return {
+        'installed_sha': installed, 'templates_release': templates,
+        'repo': row.repo, 'branch': row.branch, 'mode': updater.read_mode(),
+        'available': available,
+        'latest': {'sha': row.latest_sha, 'message': row.latest_message[:300], 'date': _iso(row.latest_date), 'url': row.latest_url,
+                   'behind_by': row.behind_by} if available else None,
+        'approved_sha': row.approved_sha or None, 'approval_pending': updater.approval_pending(),
+        'phase': phase.get('phase'), 'phase_detail': (phase.get('detail') or '')[:300],
+        'last_checked_at': _iso(row.last_checked_at), 'last_error': row.last_error[:300] or None,
+    }
+
+
 def _nessus_run(run):
     from cveFeed import nessus_scan
     data = nessus_scan.serialize_run(run)

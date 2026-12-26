@@ -1,0 +1,233 @@
+name: Penty fork — upstream release sync
+
+# The Penty fork (regrews/cvengine, branch feat/penty-api) follows upstream cvENGINE releases (hevnsnt/CVEngine, tags v*). Upstream moves the
+# Sentinel pin, and with it the nuclei templates, in its releases, so this is also how new templates reach the fork.
+#
+#   1. every day (and by hand): is the newest upstream release tag already in feat/penty-api? yes -> done.
+#   2. merge it into feat/penty-api on the branch penty/upstream-sync. A conflict opens (or updates) the issue "Upstream sync blocked" and stops:
+#      a person resolves it (docs/PENTY-UPSTREAM-SYNC.md).
+#   3. the same checks and Django test suite as upstream's build-pr.yml, in four shards.
+#   4. all green -> feat/penty-api is fast-forwarded to the merge and the issue is closed.
+#
+# Nothing is deployed here. The cvENGINE server's updater watches feat/penty-api (Settings > Updates, manual mode) and asks an administrator,
+# who approves the update; Penty also shows it to its administrators. Approval is the only way a merge reaches the server.
+on:
+  schedule:
+    - cron: '7 1 * * *'   # 01:07 UTC
+  workflow_dispatch:
+    inputs:
+      test_head:
+        description: "Run the test suite on feat/penty-api even when there is nothing to merge"
+        type: boolean
+        default: false
+  push:
+    branches: [feat/penty-api]
+    paths: ['.github/workflows/penty-upstream-sync.yml']   # a change to this file runs it once, tests included
+
+permissions:
+  contents: read
+
+concurrency:
+  group: penty-upstream-sync
+  cancel-in-progress: false
+
+env:
+  FORK_BRANCH: feat/penty-api
+  SYNC_BRANCH: penty/upstream-sync
+  UPSTREAM: https://github.com/hevnsnt/CVEngine.git
+
+jobs:
+  merge:
+    name: Merge the newest upstream release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      state: ${{ steps.merge.outputs.state }}
+      tag: ${{ steps.merge.outputs.tag }}
+      test: ${{ steps.merge.outputs.test }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          fetch-depth: 0
+      - name: Merge
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          TEST_HEAD: ${{ inputs.test_head }}
+        run: |
+          set -euo pipefail
+          git config user.name "penty-upstream-sync"
+          git config user.email "penty-upstream-sync@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch --quiet --no-tags upstream '+refs/tags/v*:refs/tags/v*'
+          tag=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          force_test=false
+          if [ "$EVENT" = push ] || [ "$TEST_HEAD" = true ]; then force_test=true; fi
+          if git merge-base --is-ancestor "$tag" HEAD; then
+            echo "feat/penty-api already has upstream $tag"
+            echo "state=current" >> "$GITHUB_OUTPUT"
+            echo "test=$force_test" >> "$GITHUB_OUTPUT"
+            if [ "$force_test" = true ]; then git push --force origin "HEAD:refs/heads/$SYNC_BRANCH"; fi
+            exit 0
+          fi
+          if git merge --no-ff --no-edit -m "Merge upstream cvENGINE $tag into the Penty fork" "$tag"; then
+            python3 scripts/check_migrations.py
+            git push --force origin "HEAD:refs/heads/$SYNC_BRANCH"
+            echo "state=merged" >> "$GITHUB_OUTPUT"
+            echo "test=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')
+          git merge --abort
+          body=$(printf 'Merging upstream **%s** into `feat/penty-api` conflicts in:\n\n%s\n\nResolve it by hand (docs/PENTY-UPSTREAM-SYNC.md). Run: %s/%s/actions/runs/%s' \
+                 "$tag" "$files" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'in:title "Upstream sync blocked"' --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream sync blocked: $tag" --body "$body"; fi
+          echo "state=conflict" >> "$GITHUB_OUTPUT"
+          echo "test=false" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests (${{ matrix.shard }} of 4)
+    needs: merge
+    if: needs.merge.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: cvengine_ci
+          POSTGRES_USER: cvengine_ci
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cvengine_ci -d cvengine_ci"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      POSTGRES_DB: cvengine_ci
+      POSTGRES_USER: cvengine_ci
+      POSTGRES_PASSWORD: ci-only-password
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+      CELERY_BROKER: redis://127.0.0.1:6379/0
+      CELERY_BACKEND: redis://127.0.0.1:6379/0
+      CVENGINE_HOME: ${{ github.workspace }}/web
+      DOMAIN_NAME: localhost
+    steps:
+      - name: Set cache directory
+        run: printf 'XDG_CACHE_HOME=%s/cvengine-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Checkout the merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.SYNC_BRANCH }}
+          persist-credentials: false
+      - name: Resolver fallback (only when the runner cannot find the Ubuntu package servers)
+        uses: ./.github/actions/resolver-fallback
+        with:
+          docker: "false"
+      - name: Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: web/requirements.txt
+      - name: Native rendering libraries
+        run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
+      - name: The proxy's own nginx image
+        run: docker pull nginx:alpine
+      - name: Install application dependencies
+        run: |
+          sed '/^psycopg2==/d' web/requirements.txt > "$RUNNER_TEMP/cvengine-ci-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/cvengine-ci-requirements.txt" psycopg2-binary==2.9.13 tblib==3.2.2 jsonschema==4.26.0
+      - name: No model change without its migration
+        if: matrix.shard == 1
+        working-directory: web
+        env:
+          DEBUG: '0'
+        run: python manage.py makemigrations --check --dry-run
+      - name: No migration number used twice
+        if: matrix.shard == 1
+        run: python scripts/check_migrations.py
+      - name: Reviewed Kingfisher rule bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/kingfisher-rules"
+          python -c "import json; [print(v, s) for v, s in json.load(open('web/cveFeed/data/secrets_validation_allowlist.json'))['kingfisher_versions'].items()]" > "$RUNNER_TEMP/kingfisher-versions.txt"
+          while read -r version pinned; do
+            dir="$root/$version"
+            mkdir -p "$dir"
+            (
+              cd "$dir"
+              gh release download "v$version" --repo mongodb/kingfisher --pattern kingfisher-rule-bundle.tgz --pattern multiple.intoto.jsonl
+              gh attestation verify kingfisher-rule-bundle.tgz --repo mongodb/kingfisher \
+                --signer-workflow mongodb/kingfisher/.github/workflows/release.yml --source-ref "refs/tags/v$version" --bundle multiple.intoto.jsonl
+              printf '%s  %s\n' "$pinned" kingfisher-rule-bundle.tgz | sha256sum --check --status
+              tar xzf kingfisher-rule-bundle.tgz
+            ) < /dev/null
+          done < "$RUNNER_TEMP/kingfisher-versions.txt"
+          printf 'CVENGINE_KINGFISHER_RULES=%s\n' "$root" >> "$GITHUB_ENV"
+      - name: Sentinel image pins
+        run: |
+          set -euo pipefail
+          sha=$(sed -n 's/.*cvENGINE-sentinel@\([0-9a-f]\{40\}\).*/\1/p' web/requirements.txt | head -1)
+          dir="$RUNNER_TEMP/sentinel-files"
+          mkdir -p "$dir"
+          for f in Dockerfile requirements.txt; do
+            curl -fsSL "https://raw.githubusercontent.com/hevnsnt/cvENGINE-sentinel/$sha/$f" -o "$dir/$f"
+          done
+          printf 'CVENGINE_SENTINEL_FILES=%s\nCVENGINE_REQUIRE_SENTINEL_FILES=1\n' "$dir" >> "$GITHUB_ENV"
+      - name: Scanner lock
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/scanner_lock.py check --remote
+      - name: Django test suite
+        working-directory: web
+        env:
+          DEBUG: '0'
+          CVENGINE_TEST_BLOCK_NETWORK: '1'
+        run: python manage.py test --noinput --parallel auto $(python ../scripts/ci_shard.py ${{ matrix.shard }} 4) --durations 15 --module-times
+
+  publish:
+    name: Fast-forward feat/penty-api
+    needs: [merge, test]
+    if: needs.merge.outputs.state == 'merged' && needs.test.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - name: Checkout the merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ env.SYNC_BRANCH }}
+          fetch-depth: 0
+      - name: Fast-forward (never a force push: a branch that moved meanwhile waits for the next run)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.merge.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:refs/heads/$FORK_BRANCH"
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'in:title "Upstream sync blocked"' --json number --jq '.[].number'); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Upstream $TAG merged and tested; feat/penty-api moved. The server deploys it after an administrator approves the update."
+          done

@@ -25,6 +25,12 @@ ALLOWED_DUPLICATES = {
     # 0142_triage_heat_override ships in 1.3.5 and the 0142 merge is applied on the 1.4 testing installs; renaming either would make Django
     # apply it again on the systems that have it. 0143_merge_... joins the two into one leaf
     'cveFeed/0142': {'0142_merge_0137_merge_builtin_scanner_schedule_0141_db_default_for_update_window.py', '0142_triage_heat_override.py'},
+    # Penty fork (regrews/cvengine): its Nessus/Penty line 0207_nessus..0210_nessus_direct was applied on the fork's servers before upstream
+    # 1.5.5 was merged in; upstream reused the numbers. 0217_merge_penty_fork joins the two lines into one leaf.
+    'cveFeed/0207': {'0207_aiusage_reasoning_kind_tier.py', '0207_nessus.py'},
+    'cveFeed/0208': {'0208_findingreview_key_without_screenshot.py', '0208_nessus_policy.py'},
+    'cveFeed/0209': {'0209_nessus_penty.py', '0209_recorrelate_windows_candidates.py'},
+    'cveFeed/0210': {'0210_nessus_direct.py', '0210_productalias.py'},
 }
 
 PREFIX = re.compile(r'^(\d{4})_.*\.py$')
