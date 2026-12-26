@@ -6,6 +6,7 @@ itself still drives scans through the same REST resources with a session token f
 Nothing here logs a password or the session token.
 """
 import logging
+import re
 import time
 
 import requests
@@ -18,6 +19,14 @@ TIMEOUT = 30
 TERMINAL_OK = ("completed",)
 TERMINAL_FAILED = ("canceled", "cancelled", "aborted", "stopped", "error")
 TERMINAL_ALL = TERMINAL_OK + TERMINAL_FAILED
+UI_SCRIPT = "/nessus6.js"
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_UI_TOKEN_PATTERNS = (
+    re.compile(r'key\s*:\s*"getApiToken"\s*,\s*value\s*:\s*function\s*\(\)\s*\{\s*return\s*"(' + _UUID + r')"'),
+    re.compile(r'getApiToken[^"]{0,120}"(' + _UUID + r')"'),
+)
+STALE_TOKEN_HINT = ("Nessus refused the request (412): the X-API-Token cvENGINE sends is out of date, which happens after Nessus restarts "
+                    "or updates, and the current one could not be read from nessus6.js")
 
 
 class NessusError(Exception):
@@ -27,6 +36,15 @@ class NessusError(Exception):
         super().__init__(message)
         self.message = str(message)
         self.status = status
+
+
+def ui_token_from_script(text):
+    """The ``X-API-Token`` value ``nessus6.js`` sends (``_Utils.getApiToken``), or None."""
+    for pattern in _UI_TOKEN_PATTERNS:
+        match = pattern.search(text or "")
+        if match:
+            return match.group(1).lower()
+    return None
 
 
 def clean_base_url(value):
@@ -57,7 +75,8 @@ def _error_message(response):
 class NessusClient:
     """Session-based Nessus client. Use ``with NessusClient(...) as client:`` or ``client.close()``."""
 
-    def __init__(self, base_url, username, password, verify_tls=True, ui_api_token=DEFAULT_UI_API_TOKEN, timeout=TIMEOUT):
+    def __init__(self, base_url, username, password, verify_tls=True, ui_api_token=DEFAULT_UI_API_TOKEN, timeout=TIMEOUT,
+                 on_ui_token_change=None):
         if not username or not password:
             raise NessusError("Nessus username and password are required")
         self.base = clean_base_url(base_url)
@@ -66,6 +85,11 @@ class NessusClient:
         self.verify = bool(verify_tls)
         self.timeout = timeout
         self.ui_api_token = str(ui_api_token or DEFAULT_UI_API_TOKEN).strip()
+        # Nessus regenerates nessus6.js, and with it the X-API-Token, when it restarts or updates. A 412 (or a cut-off answer)
+        # makes the client read the current value once and retry; on_ui_token_change(new) lets the caller remember it.
+        self.on_ui_token_change = on_ui_token_change
+        self._ui_token_checked = False
+        self._ui_token_result = ""  # "missing", "same" or "changed" once checked
         self.session = requests.Session()
         self.session.verify = self.verify
         self._token = ""
@@ -93,18 +117,70 @@ class NessusClient:
     def _headers(self):
         return {"X-Cookie": f"token={self._token}", "X-API-Token": self.ui_api_token, "Content-Type": "application/json"}
 
-    def _raw(self, method, path, body=None, timeout=None, auth=True):
+    def _send(self, method, path, body, timeout, auth):
         url = self.base + path
         headers = self._headers() if auth else {"Content-Type": "application/json", "X-API-Token": self.ui_api_token}
         try:
-            response = self.session.request(method, url, json=body, headers=headers, timeout=timeout or self.timeout)
+            return self.session.request(method, url, json=body, headers=headers, timeout=timeout or self.timeout)
         except requests.exceptions.SSLError as exc:
             raise NessusError("TLS verification failed: check the certificate or turn off TLS verification for this Nessus server") from exc
         except requests.exceptions.Timeout as exc:
             raise NessusError("Nessus did not answer in time") from exc
+        except requests.exceptions.ChunkedEncodingError:
+            # Nessus answers a request with a stale X-API-Token with a 412 that requests may fail to read.
+            return None
         except requests.exceptions.RequestException as exc:
             raise NessusError(f"Could not reach Nessus: {type(exc).__name__}") from exc
+
+    def _raw(self, method, path, body=None, timeout=None, auth=True):
+        response = self._send(method, path, body, timeout, auth)
+        if (response is None or response.status_code == 412) and self._refresh_ui_token():
+            response = self._send(method, path, body, timeout, auth)
+        if response is None:
+            if self._ui_token_result == "missing":
+                raise NessusError(STALE_TOKEN_HINT, 412)
+            raise NessusError("Nessus cut its answer off (ChunkedEncodingError)")
+        if response.status_code == 412 and self._ui_token_result == "missing":
+            raise NessusError(f"{_error_message(response)}. {STALE_TOKEN_HINT}"[:500], 412)
+        if response.status_code == 412 and self._ui_token_result == "changed":
+            raise NessusError(f"{_error_message(response)} (even with the X-API-Token nessus6.js sends now)"[:500], 412)
         return response
+
+    def fetch_ui_token(self):
+        """Read the current X-API-Token from the Nessus interface script, or None. Unauthenticated, like loading the page."""
+        try:
+            response = self.session.request("GET", self.base + UI_SCRIPT, json=None, headers={}, timeout=self.timeout)
+        except requests.exceptions.RequestException:
+            return None
+        if response is None or response.status_code != 200:
+            return None
+        try:
+            text = response.content.decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            return None
+        return ui_token_from_script(text)
+
+    def _refresh_ui_token(self):
+        """Once per client: adopt the X-API-Token nessus6.js sends now. True only when it differs from the one in use."""
+        if self._ui_token_checked:
+            return False
+        self._ui_token_checked = True
+        current = self.fetch_ui_token()
+        if not current:
+            self._ui_token_result = "missing"
+            return False
+        if current == self.ui_api_token.lower():
+            self._ui_token_result = "same"
+            return False
+        self._ui_token_result = "changed"
+        self.ui_api_token = current
+        logger.warning("Nessus X-API-Token was out of date; using the one nessus6.js sends now")
+        if self.on_ui_token_change:
+            try:
+                self.on_ui_token_change(current)
+            except Exception:  # noqa: BLE001 - remembering it is a convenience; the scan goes on with the new value
+                logger.exception("could not save the new Nessus X-API-Token")
+        return True
 
     def _json(self, method, path, body=None, timeout=None, auth=True, allow=()):
         response = self._raw(method, path, body=body, timeout=timeout, auth=auth)
@@ -266,7 +342,8 @@ class NessusClient:
 
 def probe(row):
     """Test the saved connection settings and return a small description of the Nessus server, raising ``NessusError`` on failure."""
-    with NessusClient(row.base_url, row.username, row.password, verify_tls=row.verify_tls, ui_api_token=row.ui_api_token) as client:
+    with NessusClient(row.base_url, row.username, row.password, verify_tls=row.verify_tls, ui_api_token=row.ui_api_token,
+                      on_ui_token_change=remember_ui_token(row)) as client:
         info = client.server_properties()
         info["templates"] = client.templates()[:100]
         try:
@@ -274,3 +351,11 @@ def probe(row):
         except NessusError:
             info["policies"] = []
         return info
+
+
+def remember_ui_token(row):
+    """A callback that stores a newly read X-API-Token on the settings row ``row``."""
+    def save(token):
+        row.ui_api_token = token
+        type(row).objects.filter(pk=row.pk).update(ui_api_token=token)
+    return save

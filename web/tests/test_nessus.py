@@ -114,8 +114,74 @@ class ClientTests(SimpleTestCase):
         with mock.patch.object(nessus_client.requests.Session, "request", return_value=FakeResponse(412, {"error": "API is not available"})):
             with self.assertRaises(nessus_client.NessusError) as caught:
                 nessus_client.NessusClient("https://nessus.test:8834", "gork", "super-secret", verify_tls=True)
-            self.assertEqual(caught.exception.message, "API is not available")
+            self.assertTrue(caught.exception.message.startswith("API is not available"))
+            self.assertIn("X-API-Token", caught.exception.message)  # nessus6.js had no token either: say what to check
             self.assertNotIn("super-secret", str(caught.exception))
+
+    NEW_TOKEN = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+    SCRIPT = ('var x=1;function a(){e(this,a),this.dev=!1}return g(a,[{key:"getApiToken",value:function(){return"%s"}},'
+              '{key:"getApiHeaders",value:function(){return{}}}])' % NEW_TOKEN.upper())
+
+    def _stale_nessus(self, calls, cut_off=False):
+        import requests
+
+        def fake_request(method, url, json=None, headers=None, timeout=None):
+            calls.append((method, url, dict(headers or {})))
+            if url.endswith("/nessus6.js"):
+                return FakeResponse(200, content=self.SCRIPT.encode(), ctype="application/javascript")
+            if url.endswith("/session"):
+                return FakeResponse(200, {"token": "abc123"})
+            if (headers or {}).get("X-API-Token") != self.NEW_TOKEN and method == "POST":
+                if cut_off:
+                    raise requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead")
+                return FakeResponse(412, {"error": "API is not available"})
+            if url.endswith("/scans") and method == "POST":
+                return FakeResponse(200, {"scan": {"id": 7, "uuid": "u-7", "name": "n"}})
+            return FakeResponse(200, {})
+        return fake_request
+
+    def test_a_stale_ui_token_is_read_again_from_nessus6_js_and_the_request_retried_once(self):
+        for cut_off in (False, True):
+            calls, saved = [], []
+            with mock.patch.object(nessus_client.requests.Session, "request", side_effect=self._stale_nessus(calls, cut_off)):
+                with nessus_client.NessusClient("https://nessus.test:8834", "gork", "pw", on_ui_token_change=saved.append) as client:
+                    created = client.create_scan("n", ["93.184.216.5"])
+                    client.launch_scan(7)
+            self.assertEqual(created["id"], 7)
+            self.assertEqual(saved, [self.NEW_TOKEN])
+            self.assertEqual(client.ui_api_token, self.NEW_TOKEN)
+            self.assertEqual(sum(1 for c in calls if c[1].endswith("/nessus6.js")), 1)
+            script_call = next(c for c in calls if c[1].endswith("/nessus6.js"))
+            self.assertNotIn("X-Cookie", script_call[2])  # the page script is fetched without the session
+            self.assertEqual(calls[-1][2]["X-API-Token"], self.NEW_TOKEN)  # later calls use the new value
+
+    def test_when_nessus6_js_has_the_same_token_the_412_is_reported_once_and_not_retried(self):
+        calls = []
+
+        def fake_request(method, url, json=None, headers=None, timeout=None):
+            calls.append(url)
+            if url.endswith("/nessus6.js"):
+                return FakeResponse(200, content=('key:"getApiToken",value:function(){return"%s"}' % nessus_client.DEFAULT_UI_API_TOKEN).encode(),
+                                    ctype="application/javascript")
+            if url.endswith("/session"):
+                return FakeResponse(200, {"token": "abc123"})
+            return FakeResponse(412, {"error": "API is not available"})
+
+        with mock.patch.object(nessus_client.requests.Session, "request", side_effect=fake_request):
+            with nessus_client.NessusClient("https://nessus.test:8834", "gork", "pw") as client:
+                with self.assertRaises(nessus_client.NessusError) as caught:
+                    client.create_scan("n", ["93.184.216.5"])
+                with self.assertRaises(nessus_client.NessusError):
+                    client.launch_scan(7)
+        self.assertEqual(caught.exception.message, "API is not available")
+        self.assertEqual(sum(1 for u in calls if u.endswith("/nessus6.js")), 1)
+        self.assertEqual(sum(1 for u in calls if u.endswith("/scans")), 1)
+
+    def test_ui_token_from_script(self):
+        self.assertEqual(nessus_client.ui_token_from_script(self.SCRIPT), self.NEW_TOKEN)
+        self.assertEqual(nessus_client.ui_token_from_script('getApiToken(){return "%s"}' % self.NEW_TOKEN), self.NEW_TOKEN)
+        self.assertIsNone(nessus_client.ui_token_from_script("no token here"))
+        self.assertIsNone(nessus_client.ui_token_from_script(None))
 
 
     def test_a_chosen_policy_scans_with_its_own_template_and_only_the_given_targets(self):
@@ -432,6 +498,13 @@ class SettingsAndApiTests(Fixture, TestCase):
         send(self.c, "PUT", "nessus", {"policy_id": 7, "policy_name": "x"})
         status, data = send(self.c, "PUT", "nessus", {"max_hours": 5})
         self.assertEqual(data["settings"]["policy_id"], 7)
+
+    def test_a_newly_read_ui_token_is_remembered_on_the_settings(self):
+        from cveFeed.models import NessusSettings
+        row = NessusSettings.current()
+        nessus_client.remember_ui_token(row)("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
+        self.assertEqual(NessusSettings.current().ui_api_token, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
+        self.assertEqual(row.ui_api_token, "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")
 
     def test_bad_settings_are_refused(self):
         for body in ({"base_url": "ftp://x"}, {"folder_id": 0}, {"max_hours": 99}, {"enabled": "yes"},

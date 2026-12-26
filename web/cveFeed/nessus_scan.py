@@ -24,7 +24,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from cveFeed import nessus_client
-from cveFeed.nessus_client import NessusClient, NessusError
+from cveFeed.nessus_client import NessusClient, NessusError, remember_ui_token
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,8 @@ def drop_old_reports(now=None):
 
 
 def _client(row):
-    return NessusClient(row.base_url, row.username, row.password, verify_tls=row.verify_tls, ui_api_token=row.ui_api_token)
+    return NessusClient(row.base_url, row.username, row.password, verify_tls=row.verify_tls, ui_api_token=row.ui_api_token,
+                        on_ui_token_change=remember_ui_token(row))
 
 
 def settings():
