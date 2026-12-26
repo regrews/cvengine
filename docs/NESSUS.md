@@ -78,3 +78,27 @@ The client flow and the `.nessus` XML shape were verified against Nessus Profess
 `X-API-Token` unlocking `/scans`, scan create/delete, export with the integer file id and download. The template UUIDs, folder ids
 and UI token constant can change in a future Nessus release; if the connection test fails, capture the login request in the
 browser's network panel and update **X-API-Token** and **Template UUID** in Administration > Nessus.
+
+## Penty API (fork)
+
+Penty starts Nessus scans through `/api/v1/penty/` with its service token (`web/penty_api/services.py`, `cveFeed.nessus_scan.request_direct`).
+These scans are **direct**: the target as it is (a domain, an address, a CIDR or a range), or the named entries inside it, goes to Nessus,
+which resolves and discovers by itself, so no inventory or Recon is needed. Each entry still passes: the caller's project access, being
+inside the target, the organization's exclusions and this server (`excluded_names`, address-aware), a bug bounty scope, and **public
+addresses only** (a name is resolved at request time and judged by every address; loopback, link-local, metadata, private, CGNAT, Docker and
+documentation networks are refused). A shared CDN or platform address is a warning, not a refusal. At most 4096 addresses and 200 entries
+per scan.
+
+| Verb | Path | Purpose |
+|---|---|---|
+| GET | `penty/nessus` | `{enabled, configured, reachable, unreachable_since, policy, max_hours, running_run_id, queued_count}` |
+| POST | `penty/nessus-scans` | `{target_id, hosts?, external_ref?}` → 201 new / 200 same `external_ref`; body has `rejected` and `warnings`. 400 an entry outside the target, 409 Nessus off, 422 nothing passes (with `rejected`) |
+| GET | `penty/nessus-scans?external_ref=` | find a run after a lost answer |
+| GET | `penty/nessus-scans/{id}` | run with `queue_position`, `partial`, `report_available`, `report_size`, `unreachable_since`, `direct`, `targets` |
+| POST | `penty/nessus-scans/{id}/stop` | stop a queued or running run (409 when finished) |
+| GET | `penty/nessus-scans/{id}/report` | the raw `.nessus` exactly as Nessus exported it (`X-Penty-Partial: 0/1`), 404 when none is kept |
+
+- The raw report is stored gzip on `NessusRun.report_gz` before the import and dropped after 14 days (`drop_old_reports`, run by the tick).
+- A Nessus that cannot be reached at all (connection refused or timed out, not a TLS or login failure) does not fail or strand a run: it waits
+  (`unreachable_since`) for up to `max_hours`.
+- cvENGINE still imports the findings of report hosts its inventory knows; Penty imports everything from the raw report.
