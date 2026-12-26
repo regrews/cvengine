@@ -150,7 +150,7 @@ TUNABLES = [
             'also needs two hours without trouble for that setting, work waiting and room to spare, and never reaches a level that caused trouble in the last day.',
             'autotune_pace', 'CVENGINE_AUTOTUNE_RAISE_COOLDOWN_MINUTES', 120, 10, 1440, 'minutes', auto_tunable=False),
     Tunable('autotune_window_hours', 'Hours of measurements the auto-tuner reads',
-            'How far back the auto-tuner looks at its own measurements (taken every ten minutes) when it summarises them for a decision and for the AI advisor. '
+            'How far back the auto-tuner looks at its own measurements (taken every ten minutes) when it summarizes them for a decision and for the AI advisor. '
             'An upward probe also needs the last three measurements in a row to show queued work and room to spare.',
             'autotune_pace', 'CVENGINE_AUTOTUNE_WINDOW_HOURS', 3, 1, 24, 'hours', auto_tunable=False),
     Tunable('autotune_ai_interval_hours', 'Hours between two questions to the AI advisor',
@@ -248,10 +248,24 @@ def env_pin(tunable, env=None):
     return env is not None and env != tunable.default
 
 
-def resolve(key, stored=None, auto=None):
+def resolve(key, stored=None, auto=None, levers=True):
     """{'value', 'source'} for one key: ``admin`` (saved on the page: it pins the key), ``environment`` when the variable pins it (set and not the
     default, ``env_pin``), ``auto`` (what the auto-tuner chose, mode Auto only, for a tunable that opts in), ``environment`` or ``default``. ``stored`` is the saved mapping and ``auto`` the tuned one; by default the cached
-    copies the processes use."""
+    copies the processes use. A stage's daily AI limit (``ai_levers.CAP_KEYS``) may be lowered by the auto-tuning advisor, never raised and never
+    when a person or the environment pins it (``ai_levers.cap``, source ``auto``); ``levers=False`` reads it without that."""
+    got = _resolve(key, stored, auto)
+    if levers and key in _lever_keys():
+        from cveFeed import ai_levers
+        got = ai_levers.cap(key, got)
+    return got
+
+
+def _lever_keys():
+    from cveFeed import ai_levers
+    return ai_levers.CAP_KEYS
+
+
+def _resolve(key, stored, auto):
     tunable = BY_KEY[key]
     values = stored_values() if stored is None else stored
     saved = values.get(key)

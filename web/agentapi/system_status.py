@@ -12,6 +12,7 @@ turns into ``{"error": ...}`` and a line in ``problems`` (``<probe>: timed out a
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from datetime import datetime, timedelta
@@ -584,6 +585,24 @@ def _workers_and_jobs(user):
     return admin_api.scheduler_health(None, user)  # the App Admin check there is the one system_status already made
 
 
+def schedule_label(name):
+    """A schedule's name as words: the product prefix and the dashes dropped (``cvengine-cve-sync`` reads ``cve sync``)."""
+    text = re.sub(r'^cvengine[-_]', '', str(name or ''))
+    return re.sub(r'[-_]+', ' ', text).strip() or str(name)
+
+
+OVERDUE_NAMED = 3  # the overdue schedules a status line names; the rest are counted
+
+
+def overdue_schedules_text(names):
+    """One short line for the overdue schedules: how many, the first few by name, and how many more."""
+    names = list(names or [])
+    shown = [schedule_label(n) for n in names[:OVERDUE_NAMED]]
+    more = len(names) - len(shown)
+    listed = ', '.join(shown) + (f' and {more} more' if more > 0 else '')
+    return f"schedules: {len(names)} scheduled job{'s are' if len(names) != 1 else ' is'} overdue ({listed})"
+
+
 def _schedules(health):
     past_due = [s['name'] for s in health.get('schedules', []) if s.get('next_due_state') == 'past_due_unconfirmed']
     return {'enabled': len(health.get('schedules', [])), 'past_due': past_due,
@@ -646,7 +665,7 @@ def _feeds():
     cve_entries = guidance['cves'] if guidance else CVEEntry.objects.count()
     return {'cve_entries': cve_entries, 'newest_cve_published': _iso(newest), 'last_feed_dispatch': _iso(last),
             'cve_feed_watermark': health['watermark'], 'cve_guidance': guidance, 'health': health['feeds'], 'intel_sources': health['intel'],
-            'problems': health['problems']}
+            'problems': health['problems'], 'notes': health.get('notes') or []}
 
 
 def _os_detection():
@@ -665,7 +684,14 @@ def _ai(problems=None):
             'validation_attempts_today': today,
             'autotune_advisor_today': {'used': autotune.advisor_calls_today(), 'cap': tunables.value('autotune_ai_max_per_day'),
                                        'since': 'UTC midnight'},
-            'jobs': _ai_jobs(problems, ai_jobs)}
+            'jobs': _ai_jobs(problems, ai_jobs), 'last_finding_review_at': _last_finding_review()}
+
+
+def _last_finding_review():
+    """When the finding reviewer last wrote a review (its own rows, refusals included; a host review's verdicts are not its work): a date
+    that stops moving while reviews are on and due means the reviews are not getting their turn."""
+    from cveFeed.models import FindingReview
+    return _iso(FindingReview.objects.filter(host_review__isnull=True).order_by('-created_at').values_list('created_at', flat=True).first())
 
 
 def _ai_jobs(problems, ai_jobs):
@@ -689,6 +715,16 @@ def _autotune():
             'why_not_raised': not_raised, 'pinned': [p['setting'] for p in full['pinned']], 'discovery_pin': full.get('discovery_pin'),
             'last_decisions': [{k: d[k] for k in ('at', 'setting', 'old_value', 'new_value', 'source', 'action', 'applied', 'reason')}
                                for d in full['recent_decisions'][:5]]}
+
+
+def _ai_pipeline(notes):
+    """The AI pipeline and CVE loop health (``cveFeed.pipeline_health``, cached two minutes): per AI kind the jobs waiting, the oldest, the answers
+    and the provider rate limits, the Sentinel kinds paused after refusals, each stage's backlog and the KEV times to the first record, match and
+    check. Each condition that raises a notice is also a note here."""
+    from cveFeed import pipeline_health
+    value = pipeline_health.summary()
+    notes.extend(f'ai pipeline: {line}' for line in pipeline_health.notes(value))
+    return value
 
 
 def _tools():
@@ -763,7 +799,7 @@ def _sentinels(problems):
     Sentinel. A high failure/expiry share of the last day's finished work is a problem worth surfacing here."""
     from agentapi.agent_broker import LIVE_WINDOW
     from agentapi.models import Agent, SentinelTask
-    from django.db.models import Count
+    from django.db.models import Count, Q
     now = timezone.now()
     day_ago = now - timedelta(days=1)
     agents = Agent.objects.filter(kind='scanner')
@@ -772,16 +808,38 @@ def _sentinels(problems):
         by_status[row['status']] = row['n']
     live = agents.filter(last_seen__gte=now - LIVE_WINDOW).count()
     tasks = SentinelTask.objects
-    queue = {status: tasks.filter(status=status).count() for status in ('queued', 'claimed', 'running')}
-    finished_24h = {status: tasks.filter(status=status, finished_at__gte=day_ago).count() for status in ('done', 'failed', 'expired')}
-    finished_total = sum(finished_24h.values())
+    active = tasks.filter(status__in=('queued', 'claimed', 'running')).aggregate(**{s: Count('id', filter=Q(status=s)) for s in ('queued', 'claimed', 'running')})
+    queue = {status: active[status] for status in ('queued', 'claimed', 'running')}
     from agentapi import sentinel_broker as _sb
-    waiting = tasks.filter(_sb.waiting_q(), finished_at__gte=day_ago).count()  # expired only because no slot was free: the targets stay due, not a failure
+    # The last day's finished tasks are read ONCE, every count below a filter of the same pass: a busy fleet finishes tens of thousands of tasks a
+    # day, and eight passes over them (the error text matched in each) took the probe past its five second deadline.
+    day = tasks.filter(finished_at__gte=day_ago).aggregate(
+        done=Count('id', filter=Q(status='done')), failed=Count('id', filter=Q(status='failed')), expired=Count('id', filter=Q(status='expired')),
+        # expired only because no slot was free, or handed back because the target was busy: the targets stay due, not a failure
+        waiting=Count('id', filter=_sb.waiting_q() | _sb.busy_refusal_q()),
+        # cut off by a restart of the server or of a Sentinel: not a fault of the task, counted apart
+        cut=Count('id', filter=_sb.restart_cut_q()),
+        # handed back as outside the scope the Sentinel may scan: a refusal, said on its own line and never counted as a Sentinel failure
+        refused=Count('id', filter=_sb.scope_refusal_q() & ~_sb.waiting_q()),
+        # handed back because the host limit was reached: the hosts past it are not scanned until it is raised, said on its own line, not a failure
+        limited=Count('id', filter=_sb.limit_refusal_q()))
+    finished_24h = {status: day[status] for status in ('done', 'failed', 'expired')}
+    finished_total = sum(finished_24h.values())
+    waiting, cut, refused, limited = day['waiting'], day['cut'], day['refused'], day['limited']
     finished_24h['waiting_for_slot'] = waiting
-    bad = finished_24h['failed'] + finished_24h['expired'] - waiting
-    finished_total -= waiting
+    finished_24h['cut_by_restart'] = cut
+    finished_24h['refused_out_of_scope'] = refused
+    finished_24h['refused_host_limit'] = limited
+    bad = finished_24h['failed'] + finished_24h['expired'] - waiting - refused - cut - limited
+    finished_total -= waiting + refused + cut + limited
     if finished_total >= 5 and bad / finished_total >= SENTINEL_ERROR_RATE_PROBLEM:
-        problems.append(f"sentinels: {bad} of the last {finished_total} SentinelTasks in 24h failed or stopped reporting")
+        problems.append(f"sentinels: {bad:,} of the last {finished_total:,} Sentinel tasks in 24 hours failed or stopped reporting")
+    if refused >= 5:
+        problems.append(f"sentinels: {refused:,} task{'s' if refused != 1 else ''} in 24 hours were refused by a Sentinel because the target is outside "
+                        "the scope it may scan; that work was not done")
+    if limited >= 5:
+        problems.append(f"sentinels: {limited:,} task{'s' if limited != 1 else ''} in 24 hours were refused because the limit on how many hosts may be "
+                        "scanned is reached; hosts already counted keep being scanned, new hosts wait until the limit is raised")
     recent_errors = list(tasks.filter(status__in=('failed', 'expired'), finished_at__gte=day_ago).exclude(_sb.waiting_q()).order_by('-finished_at')
                          .values('id', 'kind', 'error', 'finished_at', 'agent__name')[:SENTINEL_RECENT_ERRORS])
     from agentapi import sentinel_broker
@@ -790,10 +848,11 @@ def _sentinels(problems):
         load = sentinel_broker.load_overview(now)
     from agentapi import stage_runs
     waiting_stages = stage_runs.metrics(now)
-    stuck = (waiting_stages['oldest_wait_seconds'] or 0) > STAGE_RUN_OLD_SECONDS
+    # a stage whose task a live Sentinel is still running (an OpenVAS scan takes hours by design) is work in progress, not stuck
+    stuck = (waiting_stages.get('oldest_stalled_seconds') or 0) > STAGE_RUN_OLD_SECONDS
     if stuck:
-        problems.append(f"sentinels: a stage has waited on Sentinels for {waiting_stages['oldest_wait_seconds'] // 60} minutes "
-                        f"({waiting_stages['waiting']} stage(s) waiting)")
+        problems.append(f"sentinels: a stage has waited on Sentinels for {waiting_stages['oldest_stalled_seconds'] // 60} minutes with no Sentinel "
+                        f"working on it ({waiting_stages['waiting']} stage(s) waiting)")
     return {'registered': by_status, 'live': live, 'queue': queue, 'finished_24h': finished_24h,
            'stage_runs': waiting_stages,  # Q4: the stages waiting on Sentinels without a worker, by kind, the oldest wait, callback latency, worker slots freed
            'by_kind': by_kind,  # per kind: the live Sentinels offering it, the free slots under the per-kind caps, and why none does
@@ -890,6 +949,7 @@ def _system_probes(user):
         Probe('ai', lambda p, n, d: _ai(p)),
         Probe('signals', lambda p, n, d: _signals(d.get('queues')), after='queues'),
         Probe('autotune', lambda p, n, d: _autotune()),
+        Probe('ai_pipeline', lambda p, n, d: _ai_pipeline(n)),
         Probe('runzero', lambda p, n, d: _runzero(p)),
         Probe('udp_scan', lambda p, n, d: _udp_scan(p)),
         Probe('screenshots', lambda p, n, d: _screenshots(p, n)),
@@ -964,7 +1024,7 @@ def _system(user, problems, notes, run=None):
         if beat.get('state') == 'silent':
             problems.append(f"celery beat has not ticked for {beat.get('seconds_since_tick', 0) // 60} minutes; no schedule is being dispatched")
         elif out['schedules']['past_due']:
-            problems.append('schedules past due: ' + ', '.join(out['schedules']['past_due'][:10]))
+            problems.append(overdue_schedules_text(out['schedules']['past_due']))
     out['work'] = take('work')
     beat_state = ((out.get('schedules') or {}).get('beat') or {}).get('state')
     problem = _work_problem(out['work'], beat_state)
@@ -986,6 +1046,7 @@ def _system(user, problems, notes, run=None):
         problems.append(f"disk: only {out['disk']['free_percent']}% free ({out['disk']['free_mb']} MB)")
     out['feeds'] = take('feeds')
     problems.extend(out['feeds'].pop('problems', None) or [])  # each feed's failures and staleness (cveFeed.feed_health)
+    notes.extend(out['feeds'].pop('notes', None) or [])  # a new server's first catalog load: its status, not a fault
     last = out['feeds'].get('last_feed_dispatch')
     if last:
         age = (timezone.now() - datetime.fromisoformat(last)).total_seconds() / 3600
@@ -997,6 +1058,7 @@ def _system(user, problems, notes, run=None):
     if isinstance(out['signals'], dict) and out['signals'].get('unknown'):
         notes.append('maintainer signals not fully known: ' + ', '.join(out['signals']['unknown']) + ' (see system.signals for why)')
     out['autotune'] = take('autotune')
+    out['ai_pipeline'] = take('ai_pipeline')
     if (out['autotune'] or {}).get('discovery_pin'):
         notes.append(out['autotune']['discovery_pin']['text'])
     out['runzero'] = take('runzero')

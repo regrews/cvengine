@@ -459,11 +459,15 @@ def approved_template(path, cve_id=None):
 
 
 def resolve_template(cve_id):
-    """Choose only a currently approved, read-only and destination-bound template."""
-    from cveFeed import templategen
+    """Choose only a currently approved, read-only and destination-bound template. An installed template the Sentinels refused for its content in
+    the last days (``refused_templates``) is skipped: sending it to the next host is refused the same way."""
+    from cveFeed import refused_templates, templategen
     reason = 'no template covers this CVE'
     for path in templategen.find_existing_template(cve_id):
         _text, reason = approved_template(path, cve_id)
+        if not reason and templategen.installed_relative(path) is not None and refused_templates.refused(template_fingerprint(path)):
+            reason = refused_templates.SKIP_REASON
+            continue
         if not reason:
             return path, ''
     return '', reason
@@ -1036,12 +1040,12 @@ def _file_doubt(scan, key, product, where):
     if key in (scan.get('unplaceable') or []):
         return f'{where} carries {product} code whose version cannot be told'
     if scan.get('overflow'):
-        return f'{where} has more library banners or licence blocks than the read keeps'
+        return f'{where} has more library banners or license blocks than the read keeps'
     blocks = [b for b in scan.get('blocks') or [] if not rules_out(key, b)]
     if scan.get('blocks_more'):
-        blocks = blocks or ['more licence blocks than the read keeps']
+        blocks = blocks or ['more license blocks than the read keeps']
     if blocks:
-        return f'{where} has a licence block no rule names, which may be a {product} copy ("{(blocks or ["..."])[0][:80]}")'
+        return f'{where} has a license block no rule names, which may be a {product} copy ("{(blocks or ["..."])[0][:80]}")'
     if scan.get('loaders'):
         return f'{where} loads scripts at run time ({", ".join(scan["loaders"][:3])}), which the read does not see'
     return ''

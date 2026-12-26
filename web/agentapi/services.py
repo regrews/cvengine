@@ -240,7 +240,17 @@ def _comment_count(obj, kind):
     if count is not None:
         return count
     from cveFeed.models import FindingComment
-    return FindingComment.objects.filter(finding_kind=kind, finding_id=obj.pk).count()
+    return FindingComment.objects.filter(_comment_targets(kind, obj), finding_kind=kind).count()
+
+
+def _comment_targets(kind, obj):
+    """The ``finding_id`` values whose comments belong to this finding: its own id, and for a CVE match every copy of its key
+    (cveFeed.finding_key), so a note made on an earlier scan's copy is the finding's note on every scan after it."""
+    from django.db.models import Q
+    if kind == 'match' and getattr(obj, 'finding_key', ''):
+        from cveFeed.models import CVEMatch
+        return Q(finding_id=obj.pk) | Q(finding_id__in=CVEMatch.objects.filter(finding_key=obj.finding_key).values('id'))
+    return Q(finding_id=obj.pk)
 
 
 def _comment_count_annotation(kind):
@@ -251,6 +261,13 @@ def _comment_count_annotation(kind):
     from django.db.models.functions import Coalesce
 
     from cveFeed.models import FindingComment
+    if kind == 'match':  # the notes of every copy of the finding (cveFeed.finding_key), or the row's own when it has no key
+        from django.db.models import Q
+        from cveFeed.models import CVEMatch
+        copies = CVEMatch.objects.filter(finding_key=OuterRef(OuterRef('finding_key'))).exclude(finding_key='').values('id')
+        sub = FindingComment.objects.filter(finding_kind=kind).filter(Q(finding_id=OuterRef('pk')) | Q(finding_id__in=copies)) \
+            .order_by().values('finding_kind').annotate(n=Count('id')).values('n')
+        return Coalesce(Subquery(sub, output_field=IntegerField()), 0)
     sub = FindingComment.objects.filter(finding_kind=kind, finding_id=OuterRef('pk')) \
         .order_by().values('finding_id').annotate(n=Count('id')).values('n')
     return Coalesce(Subquery(sub, output_field=IntegerField()), 0)
@@ -1265,6 +1282,13 @@ def parse_target_list(text):
 
 BULK_MAX_PROJECTS = 50
 BULK_MAX_EXCLUSIONS = 100  # ``-domain`` lines one Add targets paste may carry; each one purges a whole domain tree organization-wide
+NAME_ESCAPE = '\\'  # "#\\#1 Web" is the project "#1 Web": a name that starts with #, a space or a backslash is written with one in front
+
+
+def unescape_name(name):
+    """A ``##`` or ``#`` header's name with its escape removed: a leading backslash keeps the character after it (the export writes one in front of a
+    name that starts with ``#``, a space or a backslash, see ``agentapi.host_export_cvengine.escape_name``)."""
+    return name[1:] if name.startswith(NAME_ESCAPE) and len(name) > 1 else name
 
 
 def parse_org_text(text, default_project=None, max_entries=None, max_projects=None):
@@ -1273,7 +1297,8 @@ def parse_org_text(text, default_project=None, max_entries=None, max_projects=No
     Targets above the first project header go to ``default_project`` when given, else they are reported; a second
     ``##`` header is reported. ``# comment`` lines are ignored. Linear in the size of the paste (a set per project does
     the de-duplication); ``max_entries`` / ``max_projects`` stop the parse with a 400 as soon as the paste carries more, so
-    an oversized paste is refused before it is walked to the end."""
+    an oversized paste is refused before it is walked to the end. A header name that starts with a backslash loses it (``unescape_name``), so
+    ``#\\#1 Web`` opens the project ``#1 Web`` and ``#\\ Web`` the project `` Web``."""
     org, groups, errors, current = None, [], [], None
     by_name, seen, total = {}, {}, 0  # project name (lower case) -> group; id(group) -> its entries as a set; entries kept so far
 
@@ -1294,6 +1319,7 @@ def parse_org_text(text, default_project=None, max_entries=None, max_projects=No
             name = line.lstrip('#').strip()
             if not name:
                 continue
+            name = unescape_name(name)
             if org is not None and name.lower() != org.lower():
                 errors.append({'value': f'##{name}', 'error': 'only one organization per paste'})
             elif org is None:
@@ -1302,7 +1328,7 @@ def parse_org_text(text, default_project=None, max_entries=None, max_projects=No
         if line.startswith('#'):
             name = line[1:].strip()
             if name and not line[1:2].isspace():  # "#Name" opens a project; "# note" is a comment
-                current = open_project(name)
+                current = open_project(unescape_name(name))
             continue
         for entry in parse_target_list(line):
             if current is None and default_project:
@@ -1835,6 +1861,9 @@ def _host(sub, others=(), labels=(), profile=None, excluded=False, root=None, sh
             # a finding the triage dismissed (``counts.dismissed_q``) stays in the list above with its classification but is not counted, as on every other surface
             'vuln_count': sum(1 for v in vulns if v.severity != 0 and not _dismissed(v)), 'info_count': sum(1 for v in vulns if v.severity == 0),
             'cve_matches': cve_count,
+            # the open matches that stand only on a version or patch level that cannot be read from outside (the review queue, counts.held_q):
+            # never confirmed and never counted above, but real rows a person can close; one entry per CVE, the same rows validate_plan settles
+            **_likely_matches(sub, others),
             'labels': list(labels),
             'profile': profile or dict(NO_PROFILE), 'excluded': bool(excluded),
             # what a person calls the host and wrote about it (display only; ``aliases`` above are the other DNS names on its addresses)
@@ -1842,10 +1871,50 @@ def _host(sub, others=(), labels=(), profile=None, excluded=False, root=None, sh
             'inventory': _host_inventory(sub, others, shared),
             'validate_plan': _validate_plan(sub, others, ips, techs, reasons)}
     row['scan_blocked'] = _scan_blocked(sub, host_key[0], list(ips), shared)
+    row['attribution'] = _attribution_block(sub, ips, shared, host_key)  # how sure the name is the organization's (cveFeed.attribution)
     if (shared or {}).get('coverage') is not None:
         row['check_coverage'] = _check_coverage(shared['coverage'], sub, others, host_key[0], excluded, hosting_info, reasons, unverified,
                                                  probe_rows, root, shared.get('coverage_rich', False))
     return row
+
+
+def _attribution_for(pids, names, lifecycle=None):
+    """``{(project id, lowercase name): (certificates, lifecycle)}`` for the names of a page: the TLS certificates stored for each name and
+    what the host record says about its DNS lifecycle. Two queries however many hosts; only the projects in ``pids`` are read. ``lifecycle``
+    is the names whose lifecycle is read (the block reads it only for a name with no stored address); default: every name."""
+    from cveFeed.archive_closure import WHY_UNRESOLVED
+    from cveFeed.models import HostState, TlsCertificate
+    certs, state = {}, {}
+    if pids and names:
+        for pid, host, port, sans, subject, chain_error, not_after in TlsCertificate.objects.filter(
+                domain__project_id__in=pids, host__in=names).values_list('domain__project_id', 'host', 'port', 'sans', 'subject', 'chain_error', 'not_after'):
+            certs.setdefault((pid, host.lower()), []).append({'port': port, 'sans': sans, 'subject': subject, 'chain_error': chain_error,
+                                                              'not_after': not_after})
+    lifecycle = names if lifecycle is None else lifecycle
+    if pids and lifecycle:
+        for pid, host, zombie_since, reason in HostState.objects.filter(project_id__in=pids, host__in=lifecycle).values_list(
+                'project_id', 'host', 'zombie_since', 'archive_reason'):
+            state[(pid, host.lower())] = {'zombie': zombie_since is not None, 'unresolved': reason == WHY_UNRESOLVED}
+    return {key: (certs.get(key, []), state.get(key, {})) for key in set(certs) | set(state)}
+
+
+def _attribution_block(sub, ips, shared, host_key):
+    """The host's ``attribution``: ``{confidence, signals, flags}`` from what is stored (``cveFeed.attribution.evaluate``). A page passes
+    the lookups it made once (``shared['attribution']``); a host read on its own makes its two lookups here, and no lookup is made per host
+    of a page. A page holds a key only for a host with a certificate or a lifecycle row the block reads: any other host reads as neither."""
+    from cveFeed import attribution
+    page = (shared or {}).get('attribution')
+    if isinstance(page, dict):
+        certs, lifecycle = page.get(host_key, ([], {}))
+    else:
+        pid = host_key[0]
+        certs, lifecycle = _attribution_for({pid} if pid else set(), {sub.name.lower()}).get(host_key, ([], {}))
+    addresses = [{'address': addr, 'is_cdn': bool(e['ip'].is_cdn), 'reverse_pointer': e['ip'].reverse_pointer or '',
+                  'last_seen': e['ip'].last_seen} for addr, e in ips.items()]
+    return attribution.evaluate({'name': sub.name, 'domain': sub.target_domain.name if sub.target_domain else '', 'cname': sub.cname or '',
+                                 'webserver': sub.webserver or '', 'cdn_name': sub.cdn_name or '', 'is_cdn': bool(sub.is_cdn),
+                                 'imported': bool(sub.is_imported_subdomain), 'discovered': sub.discovered_date, 'addresses': addresses,
+                                 'certificates': certs, 'zombie': bool(lifecycle.get('zombie')), 'unresolved': bool(lifecycle.get('unresolved'))})
 
 
 def _port_distro_field(port):
@@ -1863,6 +1932,29 @@ def _port_distro_field(port):
         if stored.get(key):
             out[key] = str(stored[key])
     return out
+
+
+def _likely_matches(sub, others):
+    """``{'cve_likely': n, 'likely_matches': [...]}`` of a host (all its current copies): its open CVE matches held for review because the version
+    or patch level cannot be read from outside (``counts.match_held``), one entry per CVE: ``{cve_id, title, kev, match_ids, patch_unknown, product}``,
+    exploited first. They are what the host's settle panel lists, so its counts and the page's agree; they never count as confirmed."""
+    from cveFeed import report_threats
+    from cveFeed.counts import match_held, match_is_open
+    from cveFeed.match_policy import patch_level_unknown
+    by = {}
+    for row in [sub, *others]:
+        for m in row.cve_matches.all():
+            if not (match_is_open(m) and match_held(m)):
+                continue
+            cve = m.cve_entry
+            e = by.get(cve.cve_id)
+            if e is None:
+                e = by[cve.cve_id] = {'cve_id': cve.cve_id, 'title': report_threats.cve_title(cve), 'kev': bool(cve.kev), 'match_ids': [],
+                                      'patch_unknown': True, 'product': m.matched_product or ''}
+            e['match_ids'].append(m.id)
+            e['patch_unknown'] = e['patch_unknown'] and patch_level_unknown(m)
+    rows = sorted(by.values(), key=lambda r: (not r['kev'], r['cve_id']))
+    return {'cve_likely': len(rows), 'likely_matches': rows[:100]}
 
 
 def _validate_plan(sub, others, ips, techs, reasons):
@@ -2365,6 +2457,9 @@ def _hosts_page(project, qs, params, extra=None, coverage=True, load=None, page_
     shared['hot'] = _hot_names_for(subs, *others.values())  # the hot CVE ids among the page's findings, one query
     shared['other_links'] = _technology_links({o.pk for rows in others.values() for o in rows})  # the copies' technology links, one query
     shared['inventories'] = _inventories_for(project, subs, others)
+    # the page's certificates and lifecycle rows, two queries however many hosts; a lifecycle is read only for a name with no stored address
+    bare = {s.name.lower() for s in subs if not any(row.ip_addresses.all() for row in (s, *others.get(s.id, ())))}
+    shared['attribution'] = _attribution_for(set(_pids_of(project, subs)), {s.name.lower() for s in subs}, bare)
     if coverage:  # which of the checks that apply to each host have run: a few queries for the whole page (cveFeed.check_coverage)
         shared['coverage'] = _coverage_for(subs, others, project)
     if page_extra:  # an ``extra`` that needs one lookup for the whole page: ``page_extra(subs, shared)`` returns the per-host function
@@ -2924,7 +3019,7 @@ def _term_filter(field, value, project=None):
             raise ApiError(400, {'component': 'component: takes a product read from a version source (component:grafana, component:docker@24), or any',
                                  'runtime': 'runtime: takes a language runtime (runtime:python, runtime:go@1.21, runtime:dotnet, runtime:nodejs, '
                                             'runtime:php, runtime:ruby, runtime:erlang), or any',
-                                 'vsource': 'vsource: takes a version source of the catalogue (vsource:grafana, vsource:prometheus-metrics), header or any'}[field])
+                                 'vsource': 'vsource: takes a version source of the catalog (vsource:grafana, vsource:prometheus-metrics), header or any'}[field])
         return _hosts_named_in(rows, project)
     if field in ('distro', 'pkg'):  # the distribution and package build a service banner names (cveFeed.distro_releases)
         from cveFeed import distro_releases
@@ -4036,7 +4131,11 @@ def set_api_credential(ctx, slug, service, values):
     cred.save()
     from cveFeed.admin_api import audit
     audit(ctx.user, 'project.api_key.set', f'{project.slug}:{service}', org=project.org_id)
-    return {'service': service, 'scope': 'project'}
+    out = {'service': service, 'scope': 'project'}
+    from cveFeed import wp_token_nudge
+    if wp_token_nudge.is_token_service(service):  # the WordPress sites not checked for want of it are queued now
+        out['wordpress_sites_queued'] = wp_token_nudge.token_changed({project.pk}, saved=True)
+    return out
 
 
 def delete_api_credential(ctx, slug, service):
@@ -4047,6 +4146,9 @@ def delete_api_credential(ctx, slug, service):
     if removed:
         from cveFeed.admin_api import audit
         audit(ctx.user, 'project.api_key.remove', f'{project.slug}:{service}', org=project.org_id)
+        from cveFeed import wp_token_nudge
+        if wp_token_nudge.is_token_service(service):
+            wp_token_nudge.token_changed({project.pk}, saved=False)
     return {'deleted': True}
 
 
@@ -4143,9 +4245,10 @@ def _cve_context(c):
             refs.append(url)
     if re.fullmatch(r'CVE-\d{4}-\d{4,}', c.cve_id, re.I):
         refs = [f'https://www.cve.org/CVERecord?id={c.cve_id}', f'https://nvd.nist.gov/vuln/detail/{c.cve_id}', *refs]
-    listed = ((getattr(c, 'intel', None) or {}).get('kev') or {}) if isinstance(getattr(c, 'intel', None), dict) else {}
-    if c.kev is True and (not listed or 'cisa_kev' in listed):  # known exploited by CISA, not only by another catalogue
-        refs.insert(0, 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog')
+    from cveFeed import kev_lists
+    lists = kev_lists.flags(getattr(c, 'intel', None), c.kev)
+    if lists[kev_lists.CISA] is True:  # the CISA catalog link only when CISA's catalog lists the CVE, not another list
+        refs.insert(0, kev_lists.CISA_CATALOG_URL)
     from cveFeed.correlation import MAX_RANGES_PER_ITEM, prepared_ranges  # the ranges as matching reads them
     affected = []
     for item in (c.affected if isinstance(c.affected, list) else [])[:30]:
@@ -4160,11 +4263,15 @@ def _cve_context(c):
             if isinstance(item.get('range_corrections'), list) and item['range_corrections']:
                 part['range_corrections'] = item['range_corrections'][:5]  # a bound cvENGINE corrected, with its sources (range_corrections)
             affected.append(part)
-    return {'description': (c.original_description or c.summary or c.title or '').strip()[:12000],
+    from cveFeed.intel import tldrcve_view
+    writeup = tldrcve_view(getattr(c, 'intel', None))  # tl;drCVE's write-up, with its CC BY 4.0 credit and links, when it has one
+    return {**({'tldrcve': writeup} if writeup else {}),
+            'description': (c.original_description or c.summary or c.title or '').strip()[:12000],
             'summary': (c.summary or '').strip()[:3000], 'affected': affected, 'references': list(dict.fromkeys(refs))[:40],
             'sources': [s for s in (c.sources if isinstance(c.sources, list) else [])[:20]
                         if isinstance(s, (str, dict))],
-            'exploitation': {'cisa_kev': c.kev, 'exploit_db': c.exploit_db, 'epss_elevated': c.epss_reached, **_intel_brief(c),
+            # kev is the combined flag (any list, or cve.now); cisa_kev, vulncheck_kev and euvd_exploited say which list lists it
+            'exploitation': {**lists, 'exploit_db': c.exploit_db, 'epss_elevated': c.epss_reached, **_intel_brief(c),
                              'note': 'Catalog and exploit references describe the CVE, not proof that this host is vulnerable.'}}
 
 
@@ -4316,7 +4423,7 @@ def _match(m):
     cve['tier'] = match_heat(m)  # rated as it applies to this host (the heat policy: a KEV match is fire only when its version is proven)
     cve['validation_tier'] = validation_heat(m)  # the heat once proven: what orders validation
     cve['heat_capped'] = cve['tier'] != cve['validation_tier']
-    return {'id': m.id, 'cve': cve, 'host': sub.name if sub else None,
+    return {'id': m.id, 'key': m.finding_key or None, 'cve': cve, 'host': sub.name if sub else None,
             'host_label': _host_label(sub.target_domain.project_id if sub and sub.target_domain_id else None, sub.name if sub else None),
             'version_only': match_policy.is_version_only(m),
             'version_proven': match_policy.version_proven(m), 'heat_reason': heat_reason(m, cve['tier']),
@@ -4529,6 +4636,39 @@ def _kev_only(params):
     return str(params.get('kev') or '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+DIFF_FACETS = ('all', 'new', 'changed', 'unchanged', 'resolved')
+
+
+def _diff_param(params):
+    """The ``diff`` facet of a findings list (cveFeed.finding_diff): all (the default), new, changed, unchanged or resolved."""
+    value = str(params.get('diff') or 'all').strip().lower()
+    if value not in DIFF_FACETS:
+        raise ApiError(400, f'diff must be one of {", ".join(DIFF_FACETS)}')
+    return value
+
+
+def _resolved_matches(project):
+    """The earlier copies a scan of their host no longer held, marked with the host row of the current scan that found them gone
+    (cveFeed.finding_diff): the rows of the current inventory's resolved findings, each the earlier copy's own (its id, key and evidence)."""
+    from django.db.models import Subquery
+    from cveFeed.correlation import latest_scan_q
+    from cveFeed.models import CVEMatch
+    from startScan.models import Subdomain
+    current = Subdomain.objects.filter(latest_scan_q()).order_by().values('id')
+    return (_scoped(CVEMatch.objects.all(), project, 'subdomain__target_domain__project').filter(resolved_in_host__in=Subquery(current))
+            .select_related('cve_entry', 'subdomain__target_domain', 'triage__verdict', 'triage__heat_override_by', 'remediation_by', 'assignee')
+            .annotate(comment_count=_comment_count_annotation('match'), **_agent_task_annotations()))
+
+
+def _finding_key_param(params):
+    """The ``key`` facet of a findings list (cveFeed.finding_key): '' when absent, else the key, checked to be 64 lower-case hex digits."""
+    from cveFeed.finding_key import is_key
+    value = str(params.get('key') or '').strip().lower()
+    if value and not is_key(value):
+        raise ApiError(400, 'key must be the 64-character key of a CVE match (the key field of a finding row)')
+    return value
+
+
 def _finding_sources(project, params, current_ids=None, counting=False, keep_dismissed=False):
     """The querysets the facets allow, keyed by type, each annotated with ``heat_rank`` (3 fire, 2 smoke, 1 ice, 0 none: the
     host card's rules, threat.match_temperature and SEVERITY_HEAT) and ``sev`` (0 info .. 4 critical; a CVE by its CVSS band,
@@ -4555,11 +4695,19 @@ def _finding_sources(project, params, current_ids=None, counting=False, keep_dis
     kev = _kev_only(params)
     if kev:
         wanted = 'cve' if wanted in ('all', 'cve') else None  # a scanner or hygiene finding has no KEV listing: none of them is KEV
+    key = _finding_key_param(params)
+    if key:
+        wanted = 'cve'  # a finding key names a CVE match (the scanner and hygiene findings have no key yet)
+    diff = _diff_param(params)
+    if diff != 'all':
+        wanted = 'cve'  # the diff state is a CVE match's (cveFeed.finding_diff); a scanner or hygiene finding has none
     from cveFeed import counts as counts_lib
     from cveFeed.closure import CLOSED
     status = params.get('status') or 'actionable'
     if status not in FINDING_STATUS_FACETS:
         raise ApiError(400, f'status must be {", ".join(FINDING_STATUS_FACETS[:-1])} or {FINDING_STATUS_FACETS[-1]}')
+    if diff == 'resolved':
+        status = 'all'  # a resolved finding is listed whatever its remediation status (the copy's own decision still shows on it)
     # closed: any closing remediation status; fixed, accepted_risk or false_positive: exactly that one
     by_status = Q(remediation_status__in=CLOSED) if status == 'closed' else Q(remediation_status=status) if status in CLOSED else None
     heat, severity = params.get('heat') or 'all', params.get('severity') or 'all'
@@ -4575,9 +4723,14 @@ def _finding_sources(project, params, current_ids=None, counting=False, keep_dis
     if wanted in ('all', 'cve'):
         # the host filter reads the current hosts it names first (``_current_named_ids``): the same rows, without the per-row plan a name filter caused
         named = _current_named_ids(project, params['host']) if params.get('host') and current_ids is None else current_ids
-        qs = _matches_qs(project, named, counting).annotate(heat_rank=match_heat_rank_expr(), sev=cve_band, **({} if counting else {'when': F('created_at')}))
+        qs = (_resolved_matches(project) if diff == 'resolved' else _matches_qs(project, named, counting)) \
+            .annotate(heat_rank=match_heat_rank_expr(), sev=cve_band, **({} if counting else {'when': F('created_at')}))
+        if diff in ('new', 'changed', 'unchanged'):
+            qs = qs.filter(diff_state=diff)
         if kev:
             qs = qs.filter(cve_entry__kev=True)
+        if key:
+            qs = qs.filter(finding_key=key)
         if status == 'actionable':
             qs = qs.exclude(ai_verdict='not_affected').exclude(remediation_status__in=CLOSED).exclude(counts_lib.held_q('match'))
             qs = qs if keep_dismissed else qs.exclude(counts_lib.dismissed_q())
@@ -4621,7 +4774,8 @@ def _finding_sources(project, params, current_ids=None, counting=False, keep_dis
                 .annotate(heat_rank=severity_heat_rank_expr(), sev=F('severity'), when=F('first_seen'),
                           comment_count=_comment_count_annotation('hygiene'))
         if status == 'actionable':
-            qs = qs.filter(status='open', severity__gte=1).exclude(remediation_status__in=CLOSED)
+            # a planning item (counts.PLANNING_CHECKS: a key exchange that is not post-quantum) is listed under status=all and on Crypto readiness
+            qs = qs.filter(status='open', severity__gte=1).exclude(remediation_status__in=CLOSED).exclude(counts_lib.planning_q())
             qs = qs if keep_dismissed else qs.exclude(counts_lib.dismissed_q())
         elif status == 'review':
             qs = qs.none()  # a hygiene finding is never held for review
@@ -4695,9 +4849,11 @@ def _finding_row(kind, obj):
         if obj.source == 'host':
             note += ' (reported by the host)'
         status = 'ruled out' if obj.ai_verdict == 'not_affected' else obj.remediation_status
+        if obj.resolved_in_host:  # an earlier scan's copy the current scan of its host no longer holds (cveFeed.finding_diff)
+            status = 'resolved'
         # KEV is shown on the row whatever the heat: a known-exploited match whose version is not proven shows smoke, not fire
         from cveFeed.threat import heat_reason, validation_heat
-        extra = {'cvss': cve.cvss, 'description': _cve_description(cve, 160), 'kev': bool(cve.kev), 'exploit': bool(cve.exploit_db),
+        extra = {'key': obj.finding_key or None, 'diff': 'resolved' if obj.resolved_in_host else (obj.diff_state or None), 'cvss': cve.cvss, 'description': _cve_description(cve, 160), 'kev': bool(cve.kev), 'exploit': bool(cve.exploit_db),
                  'version_only': match_policy.is_version_only(obj), 'version_proven': match_policy.version_proven(obj),
                  'heat_capped': heat != validation_heat(obj),  # held below the heat it would have once proven
                  'heat_reason': heat_reason(obj, heat), 'port': port, 'protocol': protocol if port else None, 'url': url}
@@ -4850,8 +5006,12 @@ def list_findings(ctx, slug, params):
             row['project'], row['project_name'] = (owner.slug, owner.name) if owner else (None, None)
         results.append(row)
     _attach_reviews(results)
-    return {'count': total, 'total': total, 'truncated': False, **_next_page(total, page, size), 'page': page,
-            'page_size': size, 'counts': {key: counts.get(key, 0) for key in FINDING_TYPES}, 'retest': _retest_counts(project), 'results': results}
+    out = {'count': total, 'total': total, 'truncated': False, **_next_page(total, page, size), 'page': page,
+           'page_size': size, 'counts': {key: counts.get(key, 0) for key in FINDING_TYPES}, 'retest': _retest_counts(project), 'results': results}
+    if params.get('alert'):  # an old email's link: what closed since it was sent, and why (cveFeed.alert_links.closed_since)
+        from cveFeed import alert_links
+        out['alert_closed'] = alert_links.closed_since(params['alert'], sources)
+    return out
 
 
 def _next_page(total, page, size):
@@ -4862,7 +5022,7 @@ def _next_page(total, page, size):
 
 FINDING_COUNTS_SECONDS = 15  # how long the counts of a count-only Findings request are shared; a finding closed, reopened or given a heat drops them at once
 # (the revision bump). A page of rows always counts afresh, so its counts and its rows agree.
-FINDING_COUNT_PARAMS = ('type', 'ai', 'kev', 'status', 'heat', 'severity', 'host', 'internal', 'alert', 'ids')  # every parameter the sources are built from
+FINDING_COUNT_PARAMS = ('type', 'ai', 'kev', 'status', 'heat', 'severity', 'host', 'internal', 'alert', 'ids', 'key', 'diff')  # every parameter the sources are built from
 
 
 def _finding_counts(project, params, sources):
@@ -5111,7 +5271,7 @@ def update_match(ctx, slug, match_id, status=None, note=None, assignee=UNSET):
     if status is not None:
         _check_status(status)
     note = _clean_note(note)
-    m = _matches_qs(project).filter(id=match_id).first()
+    m = _matches_qs(project).filter(id=match_id).first() or _current_copy(project, match_id)
     if not m:
         raise ApiError(404, 'match not found')
     new_user = _resolve_assignee(project, assignee) if assignee is not UNSET else None  # before the first write
@@ -5123,7 +5283,36 @@ def update_match(ctx, slug, match_id, status=None, note=None, assignee=UNSET):
                     before, status, note, finding_kind='match', finding_id=m.id)
     if assignee is not UNSET:
         _apply_assignee(project, 'match', m, new_user, ctx.user)
+    if status is not None or assignee is not UNSET:
+        _mirror_to_newer_copies(m)
     return _match(m)
+
+
+def _current_copy(project, match_id):
+    """The current copy of the finding that ``match_id`` names, when that id is an earlier scan's copy (cveFeed.finding_key): a rescan
+    stores the same finding again under a new id, and a client that still holds the old id writes to the finding, not to a row no list
+    shows. None when the id names no match of the project, the match has no key yet, or its finding is not in the current inventory."""
+    from cveFeed.finding_key import is_key
+    from cveFeed.models import CVEMatch
+    old = _scoped(CVEMatch.objects.all(), project, 'subdomain__target_domain__project').filter(pk=match_id).only('finding_key').first()
+    if old is None or not is_key(old.finding_key):
+        return None
+    return _matches_qs(project).filter(finding_key=old.finding_key).order_by('-subdomain__scan_history_id', '-id').first()
+
+
+def _mirror_to_newer_copies(m):
+    """Copy the remediation status, note and assignee of the current copy ``m`` onto the copies of the same finding on scans newer than
+    its own (a scan still running, which has not become current yet). A scan writes its copies while a person may be deciding on the
+    older one; a copy written from the older one before the decision would otherwise start open when the scan finishes."""
+    from cveFeed.models import CVEMatch
+    if not m.finding_key or not m.subdomain_id:
+        return
+    scan = m.subdomain.scan_history_id
+    if scan is None:
+        return
+    CVEMatch.objects.filter(finding_key=m.finding_key, subdomain__scan_history_id__gt=scan).update(
+        remediation_status=m.remediation_status, remediation_note=m.remediation_note, remediation_updated_at=m.remediation_updated_at,
+        remediation_by_id=m.remediation_by_id, assignee_id=m.assignee_id)
 
 
 STATUS_KINDS = ('match', 'vulnerability', 'hygiene')  # finding kinds with a remediation workflow; a web route has none
@@ -5870,7 +6059,7 @@ def _triage_brief(t):
     from cveFeed import triage as triage_lib
     if t is None:
         return {'classification': '', 'status': 'untracked', 'validation_status': 'none', 'overridden': False, 'severity_adjust': 0,
-                'first_seen': None, 'last_seen': None}
+                'hard_evidence': [], 'first_seen': None, 'last_seen': None}
     v = t.verdict
     validation_status = ('observed' if t.validation_status == 'clean' and t.validation_steps and
                          all(step.get('result') in ('observed', 'reaffirmed') for step in t.validation_steps)
@@ -5880,6 +6069,7 @@ def _triage_brief(t):
     return {'classification': t.classification, 'status': t.status, 'validation_status': validation_status,
             'overridden': triage_lib.overridden(v, t),
             'severity_adjust': triage_lib.shown_severity_adjust(v, t),
+            'hard_evidence': list(t.hard_evidence or []),  # the same facts as the detail's ai.hard_evidence, read from the row the list already holds
             'first_seen': _iso(t.first_seen), 'last_seen': _iso(t.last_seen)}
 
 
@@ -5994,7 +6184,11 @@ def _how_found_match(m):
     if rng:
         steps.append(_kv('Advisory range', ', '.join(f'{k} {v}' for k, v in rng.items() if v) or 'no usable bound'))
     inside = {True: 'inside the affected range', False: 'outside the affected range', None: 'unknown (no version, or no usable bound to compare)'}
-    steps.append(_kv('Version check', inside[m.version_in_range]))
+    if ev.get('open_fix'):
+        from cveFeed.match_policy import open_fix_reason
+        steps.append(_kv('Version check', 'needs validation: ' + open_fix_reason(ev)))
+    else:
+        steps.append(_kv('Version check', inside[m.version_in_range]))
     if m.distro_status in ('patched', 'vulnerable', 'backport') or ev.get('distro'):
         steps.append(_kv('Distribution', label_for(m.distro_status, m.distro_fixed_version, ev.get('distro_fix'))
                          or ', '.join(f'{k} {v}' for k, v in (ev.get('distro') or {}).items() if v)))
@@ -6197,7 +6391,7 @@ def finding_detail(ctx, slug, kind, finding_id):
                          'error': 'Validation failed; see scoped activity and worker diagnostics.' if job.error else ''}
     heat = _shown_heat(kind, obj) if kind in HEAT_KINDS else None
     return {
-        'kind': kind, 'id': obj.pk, 'title': title, 'host': host, 'target': target,
+        'kind': kind, 'id': obj.pk, 'key': getattr(obj, 'finding_key', None) or None, 'title': title, 'host': host, 'target': target,
         # the heat it shows on its host, why, and a heat a person set by hand (null: cvENGINE derives it); a hygiene finding or a route has none
         'heat': heat, 'heat_reason': _shown_heat_reason(kind, obj, heat) if heat else '',
         'heat_override': _heat_override(t) if kind in HEAT_KINDS else None,
@@ -6327,8 +6521,9 @@ def list_finding_comments(ctx, slug, kind, finding_id, params=None):
     project, _ = get_one_project(ctx, slug)
     if kind not in STATUS_KINDS:
         raise ApiError(400, f'kind must be one of {", ".join(STATUS_KINDS)}')
-    _finding_obj(project, kind, finding_id)  # 404 for an unknown finding, or one in another project
-    rows = FindingComment.objects.filter(project=project, finding_kind=kind, finding_id=finding_id).select_related('author').order_by('id')
+    obj = _finding_obj(project, kind, finding_id)  # 404 for an unknown finding, or one in another project
+    rows = (FindingComment.objects.filter(_comment_targets(kind, obj), project=project, finding_kind=kind)
+            .select_related('author').order_by('id'))
     return paginate(rows, params or {}, _comment)
 
 
@@ -6340,7 +6535,7 @@ def _finding_notes(project, kind, obj):
     from cveFeed.models import FindingComment
     if kind not in STATUS_KINDS:
         return []
-    rows = (FindingComment.objects.filter(project=project, finding_kind=kind, finding_id=obj.pk).select_related('author')
+    rows = (FindingComment.objects.filter(_comment_targets(kind, obj), project=project, finding_kind=kind).select_related('author')
             .order_by('-created_at', '-id')[:FINDING_NOTES_SHOWN])
     return [_comment(c) for c in rows]
 
@@ -6540,7 +6735,8 @@ def _triage_item(t):
             'route_auth': 'route', 'hygiene': 'hygiene'}[t.kind]
     title = (finding.cve_entry.cve_id if kind == 'match' else finding.name if kind == 'vulnerability'
              else finding.url if kind == 'route' else finding.title) if finding else ''
-    return {'id': t.id, 'kind': t.kind, 'finding': {'type': kind, 'id': finding.pk if finding else None}, 'host': t.host, 'title': title,
+    return {'id': t.id, 'kind': t.kind, 'finding': {'type': kind, 'id': finding.pk if finding else None,
+                                                    'key': getattr(finding, 'finding_key', None) or None}, 'host': t.host, 'title': title,
             **_triage_brief(t)}
 
 

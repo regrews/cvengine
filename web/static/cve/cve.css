@@ -363,6 +363,14 @@ a.cve-link{font-family:var(--mono)}
 .port{font:var(--fw-semi) var(--fs-1) var(--mono);padding:var(--s-1) var(--s-2);border-radius:var(--r-s);background:var(--surface);border:1px solid var(--line-2);color:var(--ink-2)}
 .cards{display:grid;gap:var(--s-3);grid-template-columns:1fr}
 .row-card{display:flex;flex-direction:column;gap:var(--s-1)}
+/* Administration, People: what a person can see (admin-people.js); one place per line, its organization or project count in small text */
+.scope-cell{display:flex;flex-direction:column;gap:var(--s-1);min-width:0}
+.scope-item{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:var(--s-2)}
+.scope-name{white-space:nowrap}
+.scope-item .note,.scope-more{font-size:var(--fs-1)}
+.scope-full{margin:var(--s-3) 0 var(--s-4);padding:var(--s-3) 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.scope-full .scope-lead{margin:0 0 var(--s-1);font-weight:var(--fw-semi)}
+.scope-full .note{margin:0}
 .more-row{display:flex;justify-content:center;margin-top:var(--s-4)}
 .selbar{display:flex;gap:var(--s-2);align-items:center;flex-wrap:wrap;padding:var(--s-2) var(--s-3);margin-bottom:var(--s-3);background:var(--ink);color:var(--on-ink);border-radius:var(--r);font-size:var(--fs-3);font-weight:var(--fw-semi)}
 .selbar .btn.ghost{background:transparent;color:var(--on-ink);border-color:color-mix(in srgb,var(--on-ink) 40%,transparent)}
@@ -392,6 +400,9 @@ a.cve-link{font-family:var(--mono)}
   .table td.full{display:block;text-align:left}
   .table td.full::before{display:none}
   .table .row-card{text-align:left}
+  .table td:has(> .scope-cell){align-items:flex-start}
+  .table .scope-cell{align-items:flex-end}
+  .table .scope-item{justify-content:flex-end}
   .table select{max-width:60%}
   .table td.sel{width:auto;justify-content:flex-start;padding:var(--s-2) 0}
   .table td.sel::before{display:none}
@@ -470,6 +481,7 @@ a.cve-link{font-family:var(--mono)}
 .sb-row{display:flex;gap:var(--s-3);align-items:flex-start;justify-content:space-between}
 .sb-row p{flex:1;min-width:0}
 .sb-row .sb-dismiss{flex:none}
+.sb-row .sb-live,.scannerbar .ab-live{flex:none;align-self:center;font-size:var(--fs-sm,.85em);opacity:.75;max-width:14em}
 @media (max-width:639px){.sb-row{flex-direction:column;align-items:flex-start}}
 .scannerbar .sb-disabled{padding:var(--s-2) var(--s-3);background:var(--ice-bg);color:var(--ice-ink);box-shadow:inset 3px 0 0 var(--ring-ice);font-weight:var(--fw-semi)}
 .scannerbar .sb-cooling{padding:var(--s-2) var(--s-3);background:var(--smoke-bg);color:var(--smoke-ink);box-shadow:inset 3px 0 0 var(--smoke)}
@@ -494,50 +506,11 @@ a.cell{cursor:pointer;transition:background .12s}@media (hover:hover) and (point
 .cell p{font-size:var(--fs-2);color:var(--muted)}
 .cell p b{color:var(--ink)}
 
-/* surface map: one tile per host, coloured by its worst temperature. Few hosts get big labelled tiles; hundreds shrink to dots. */
-.map{--cols:1;--rows:1;display:grid;gap:var(--s-2);grid-template-columns:repeat(var(--cols),minmax(0,1fr));grid-template-rows:repeat(var(--rows),minmax(0,1fr));flex:1 1 0;min-height:150px}
-#c-map .map{height:auto}
-.map[data-size="xl"]{--hx:92px}
-.hx{display:block;min-width:0;min-height:0;border-radius:var(--r-s);background:var(--clean);padding:0;cursor:pointer;position:relative;transition:transform .1s,border-color .1s;
-  overflow:hidden;text-decoration:none;color:var(--ink-2)}
-.hx .score{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font:var(--fw-semi) var(--fs-2)/1 var(--mono);color:var(--on-solid);opacity:.95}
-.hx.clean .score{color:var(--on-ok)}.hx.ice .score{color:var(--on-ice)}.hx.smoke .score{color:var(--on-smoke)}
-.map[data-size="xl"] .hx .score{font-size:var(--fs-4)}
-.hx.fire{background:var(--fire)}.hx.smoke{background:var(--smoke)}.hx.ice{background:var(--ice)}.hx.clean{background:var(--ok)}
-/* few hosts: quiet labelled cards with a thin coloured edge; many hosts: compact solid squares */
-.map[data-size="xl"] .hx{padding:var(--s-2) var(--s-3) var(--s-2) var(--s-3);display:flex;align-items:flex-end;font:var(--fw-semi) var(--fs-1)/1.15 var(--mono);letter-spacing:0;border-radius:var(--r);background:var(--surface-2);border:1px solid var(--line-2);color:var(--ink)}
-.map[data-size="xl"] .hx::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--ok)}
-.map[data-size="xl"] .hx.clean{border-color:var(--clean-ring)}
-.map[data-size="xl"] .hx.fire::before{background:var(--fire)}.map[data-size="xl"] .hx.smoke::before{background:var(--smoke)}.map[data-size="xl"] .hx.ice::before{background:var(--ice)}
-.map[data-size="xl"] .hx .score{justify-content:flex-start;padding-left:var(--s-1)}@media (hover:hover) and (pointer:fine){.map[data-size="xl"] .hx:hover{border-color:var(--ink)}}.hx:focus-visible{z-index:2;outline:2px solid var(--ink);outline-offset:1px}@media (hover:hover) and (pointer:fine){.hx:hover{z-index:2;outline:2px solid var(--ink);outline-offset:1px}}@media (hover:hover) and (pointer:fine){.map:not([data-size="xl"]) .hx:hover{transform:scale(1.3)}}
-.hx.enter{animation:cellin .35s var(--ease) backwards}
-.hx.enter.new{animation:cellin .35s var(--ease) backwards,flash 1.2s var(--ease) .3s 2}
-.hx.unscanned{background:repeating-linear-gradient(135deg,var(--sunk) 0 4px,var(--hatch) 4px 7px);color:var(--ink-2)}
-.hx.unscanned .score{color:var(--ink-2)} /* the hatched tile is light in both themes: the white score text of the filled tiles vanished on it */
-.map[data-size="xl"] .hx.unscanned{background:var(--surface-2)}
-.map[data-size="xl"] .hx.unscanned::before{background:repeating-linear-gradient(0deg,var(--line-2) 0 3px,transparent 3px 6px)}
-@keyframes cellin{from{transform:scale(.92);opacity:0}}
-@keyframes flash{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--ink) 22%,transparent)}}
-.map-empty{font-size:var(--fs-2);color:var(--muted);align-self:center}
 .legend{display:flex;flex-wrap:wrap;gap:var(--s-2) var(--s-4);font:var(--fw-semi) var(--fs-1) var(--mono);color:var(--muted);margin-top:auto}
 .legend span{display:inline-flex;align-items:center;gap:var(--s-2)}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:var(--r-s);background:var(--muted)}
 .legend i.fire{background:var(--fire)}.legend i.smoke{background:var(--smoke)}.legend i.ice{background:var(--ice)}.legend i.clean{background:var(--ok)}
 .legend b{color:var(--ink)}
-.map-tip{position:fixed;z-index:60;pointer-events:none;background:var(--surface);color:var(--ink);border:1px solid var(--line-2);border-radius:var(--r-l);box-shadow:var(--sh-2);padding:var(--s-3) var(--s-3);max-width:260px;font:var(--fw-medium) var(--fs-1)/1.4 var(--font)}
-.map-tip .tip-head{display:flex;align-items:center;gap:var(--s-2)}
-.map-tip .tip-head b{font:var(--fw-semi) var(--fs-2) var(--mono)}
-.map-tip .tip-dot{width:9px;height:9px;border-radius:50%;background:var(--ok)}
-.map-tip .tip-dot.fire{background:var(--fire)}.map-tip .tip-dot.smoke{background:var(--smoke)}.map-tip .tip-dot.ice{background:var(--ice)}
-.map-tip .tip-heat{color:var(--muted);font-size:var(--fs-1);text-transform:none;letter-spacing:0}
-.map-tip .tip-name{font:var(--fw-semi) var(--fs-1) var(--mono);word-break:break-all;margin-top:var(--s-1)}
-.map-tip .tip-project{color:var(--muted);margin-top:0;font-size:var(--fs-1)}
-.map-tip .tip-facts{color:var(--muted);margin-top:var(--s-1);font-size:var(--fs-1)}
-.map-tip .tip-vuln{margin-top:var(--s-2);display:flex;align-items:center;gap:var(--s-1);font:var(--fw-semi) var(--fs-1) var(--mono)}
-.map-tip .tip-tag{font:var(--fw-semi) var(--fs-1) var(--mono);letter-spacing:0;padding:0 var(--s-1);border-radius:var(--r-s);background:var(--ice);color:var(--on-ice)}
-.map-tip .tip-tag.fire{background:var(--fire);color:var(--on-solid)}.map-tip .tip-tag.smoke{background:var(--smoke);color:var(--on-smoke)}
-.map-tip .tip-reason{color:var(--muted);margin-top:var(--s-1);font-size:var(--fs-1);padding-left:var(--s-2);position:relative}
-.map-tip .tip-reason::before{content:"·";position:absolute;left:2px}
 
 /* feed temperature: three solid bars, each filters the feed */
 .temps{display:flex;flex-direction:column;gap:var(--s-2)}
@@ -568,6 +541,11 @@ a.cell{cursor:pointer;transition:background .12s}@media (hover:hover) and (point
 .graph-empty form{width:100%;max-width:360px}
 .counts{display:flex;gap:var(--s-2) var(--s-4);flex-wrap:wrap;margin:var(--s-3) 0 var(--s-1);font:var(--fw-medium) var(--fs-2) var(--mono);color:var(--muted)}
 .counts b{color:var(--ink);font-weight:var(--fw-semi)}
+.d-foot{display:flex;align-items:baseline;justify-content:space-between;gap:var(--s-2) var(--s-4);flex-wrap:wrap}
+.d-foot>.counts{margin:var(--s-3) 0 var(--s-1)}
+.d-full{margin-left:auto;font:var(--fw-medium) var(--fs-2) var(--mono);color:var(--muted);text-decoration:underline;text-underline-offset:3px;white-space:nowrap}
+.d-full:hover,.d-full:focus-visible{color:var(--ink)}
+@media (pointer:coarse){.d-full{display:inline-flex;align-items:center;min-height:var(--hit)}} /* a 44px touch target, as scripts/ui_touchcheck.py asks */
 .ticker{list-style:none;margin:var(--s-2) 0 0;padding:0 0 var(--s-6);height:130px;overflow-y:auto;overflow-anchor:none;overscroll-behavior:contain;scrollbar-width:none;font:var(--fw-medium) var(--fs-2) var(--mono);-webkit-mask-image:linear-gradient(#000 80%,transparent);mask-image:linear-gradient(#000 80%,transparent)}
 .ticker::-webkit-scrollbar{display:none}
 .ticker:empty{display:none} /* nothing found yet: no blank box under the graph */
@@ -751,6 +729,36 @@ body.soc .soc-hud{display:block;position:absolute;inset:0;z-index:3;pointer-even
 .soc-stage{grid-column:1;color:var(--muted);font:var(--fw-medium) var(--fs-1) var(--font)}
 .soc-elapsed{grid-row:1/3;grid-column:2;align-self:center;color:var(--fire);font:var(--fw-semi) var(--fs-1) var(--mono)}
 .soc-idle{display:block!important;color:var(--muted);font:var(--fw-medium) var(--fs-2) var(--font)}
+/* SOC mode's side panel takes turns (static/cve/soc-top10.js): Scanning now, then the Top 10 to fix. It fades out, changes while hidden, fades back in */
+.soc-feed{transition:opacity .4s var(--ease),visibility 0s}
+.soc-feed.soc-fading{opacity:0;visibility:hidden;transition:opacity .4s var(--ease),visibility 0s linear .4s}
+.soc-feed[data-panel=top]{width:min(560px,calc(100% - 24px))}
+.soc-feed[data-panel=scans] .soc-pane-top,.soc-feed[data-panel=top] .soc-pane-scans{display:none}
+.soc-feed-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:var(--s-1) var(--s-3);margin:0 0 var(--s-2)}
+.soc-feed .soc-feed-head h2{margin:0;color:var(--ink);font:var(--fw-semi) var(--fs-3) var(--font)}
+.soc-feed-head .soc-top-count{margin-left:var(--s-2);color:var(--muted);font:var(--fw-medium) var(--fs-1) var(--mono)}
+.soc-turn{display:inline-flex;align-items:center;gap:var(--s-2);color:var(--muted);font:var(--fw-medium) var(--fs-1) var(--font);white-space:nowrap}
+.soc-turn [data-soc-next]{font-family:var(--mono);color:var(--ink-2)}
+.soc-dots{display:inline-flex;gap:4px}
+.soc-dots i{width:8px;height:8px;border-radius:50%;background:var(--line-2)}
+.soc-dots i.on{background:var(--ink)}
+.soc-feed ol{margin:0;padding:0;list-style:none}
+.soc-feed .soc-top-row{grid-template-columns:24px minmax(0,1fr);align-items:start}
+.soc-rank{color:var(--muted);font:var(--fw-semi) var(--fs-3)/1.3 var(--mono);text-align:right}
+.soc-top-main{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s-1);min-width:0}
+.soc-top-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--s-2)}
+.soc-top-subject{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--s-2);min-width:0}
+.soc-top-head .badge{flex:none}
+.soc-feed .soc-top-subject a{font:var(--fw-semi) var(--fs-3) var(--mono);white-space:nowrap}
+.soc-feed a.soc-finding{font:var(--fw-semi) var(--fs-3) var(--font);white-space:normal;overflow-wrap:break-word}
+.soc-top-what{color:var(--ink-2);font:var(--fw-medium) var(--fs-2) var(--font)}
+.soc-top-where{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--s-3);color:var(--muted);font:var(--fw-medium) var(--fs-1) var(--font)}
+.soc-top-where>*{white-space:nowrap}
+.soc-feed .soc-top-where a{font:var(--fw-medium) var(--fs-2) var(--mono);color:var(--ink-2);white-space:normal;overflow-wrap:anywhere}
+.soc-sure.is-confirmed{color:var(--ink);font-weight:var(--fw-semi)}
+.soc-sure.is-likely{color:var(--muted)}
+@media (max-width:600px){body.soc .soc-feed{max-height:55dvh}}
+@media (prefers-reduced-motion:reduce){.soc-feed,.soc-feed.soc-fading{transition:none}}
 .graph-band{position:absolute;border:1px dashed var(--ink);background:color-mix(in srgb,var(--ink) 6%,transparent);pointer-events:none;z-index:2}
 .node-card{margin-top:var(--s-3);min-height:72px}
 .node-head{display:flex;gap:var(--s-3);align-items:center;margin-bottom:var(--s-3);flex-wrap:wrap}
@@ -1213,6 +1221,12 @@ pre.mono{margin:0 0 var(--s-2);padding:var(--s-2) var(--s-3);background:var(--in
 .ai-usage-signal{display:flex;flex-direction:column;gap:var(--s-2);max-width:240px;flex:0 1 240px;padding:var(--s-4) var(--s-4);border:1px solid var(--line-2);border-radius:var(--r-l);background:var(--surface)}
 .ai-usage-signal strong{font-size:var(--fs-3)}.ai-usage-signal span{font-size:var(--fs-1);color:var(--muted);line-height:1.4}
 .ai-usage-signal.ok strong{color:var(--ok-ink)}.ai-usage-signal.bad strong{color:var(--fire-ink)}
+.ai-usage-budget{margin:0;padding:var(--s-4) var(--s-5);border-left:4px solid var(--line-2);overflow-wrap:anywhere;line-height:1.5}
+.ai-usage-budget.bad{border-left-color:var(--fire-ink)}.ai-usage-budget.warn{border-left-color:var(--smoke-ink)}.ai-usage-budget.ok{border-left-color:var(--ok-ink)}
+.ai-pipeline{padding:var(--s-4) var(--s-5);border-left:4px solid var(--ok-ink)}.ai-pipeline.amber{border-left-color:var(--smoke-ink)}.ai-pipeline.red{border-left-color:var(--fire-ink)}
+.ai-pipeline h3{margin:0 0 var(--s-2)}.ai-pipeline-rows{margin:0;padding:0;list-style:none}
+.ai-pipeline-row{margin:0;padding:var(--s-1) 0 var(--s-1) var(--s-3);border-left:4px solid var(--ok-ink);overflow-wrap:anywhere;line-height:1.5}
+.ai-pipeline-row.amber{border-left-color:var(--smoke-ink)}.ai-pipeline-row.red{border-left-color:var(--fire-ink)}
 .ai-usage-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--s-3);margin:var(--s-4) 0 var(--s-5)}
 .ai-usage-metric{min-width:0;padding:var(--s-5);display:flex;flex-direction:column;gap:var(--s-2)}
 .ai-usage-metric strong{display:block;overflow-wrap:anywhere;font-size:clamp(1.3rem,2vw,1.85rem);letter-spacing:0;line-height:1.1;font-variant-numeric:tabular-nums}
@@ -1365,20 +1379,6 @@ a.bb-tile{text-decoration:none;color:inherit;display:block}a.bb-tile:focus-visib
 .split-pane .why{margin-top:var(--s-3)}
 .split-pane .host-assess-head{margin-bottom:var(--s-1)}
 
-/* dashboard map: an empty map explains itself */
-.map-empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-2);padding:var(--s-4);border:1px dashed var(--line-2);border-radius:var(--r);color:var(--muted)}
-.map-empty::before{content:"";align-self:stretch;height:26px;background:repeating-linear-gradient(90deg,var(--sunk) 0 26px,transparent 26px 32px);border-radius:var(--r-s);opacity:.9}
-.map-empty b{color:var(--ink);font-size:var(--fs-3)}
-.map-empty p{margin:0;font-size:var(--fs-2);max-width:44ch}
-
-/* few hosts: the card names its host (the score was white on a pale card and invisible) */
-.hx .hx-name{display:none}
-.map[data-size="xl"] .hx{flex-direction:column;align-items:flex-start;justify-content:space-between;gap:var(--s-2)}
-.map[data-size="xl"] .hx .score{position:static;inset:auto;order:1;padding:0;font-size:var(--fs-1);color:var(--muted);opacity:1;justify-content:flex-start}
-.map[data-size="xl"] .hx .score::before{content:"score ";font-weight:var(--fw-medium)}
-.map[data-size="xl"] .hx .hx-name{order:2;display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-size:var(--fs-2);font-weight:var(--fw-semi)}
-.map[data-size="xl"] .hx .score{gap:var(--s-1)}
-
 /* ---- scan detail: a fact grid, counted tabs, a legend for the severity bar ---- */
 .scan-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:var(--s-2);font:inherit;color:inherit}
 .scan-meta .fact{display:flex;flex-direction:column;gap:var(--s-1);padding:var(--s-3) var(--s-4);background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r)}
@@ -1449,6 +1449,9 @@ a.bb-tile{text-decoration:none;color:inherit;display:block}a.bb-tile:focus-visib
 .host-rescan{margin-left:auto}
 .host-labels{display:flex;flex-wrap:wrap;gap:var(--s-2);margin-top:2px}
 .split-pane .tiles{grid-template-columns:repeat(3,1fr);margin:var(--s-4) 0 0}
+/* a host with likely CVEs has a fourth tile: two by two, or one row of four where there is room */
+.split-pane .tiles:has(> :nth-child(4)){grid-template-columns:repeat(2,1fr)}
+@media (min-width:1280px){.split-pane .tiles:has(> :nth-child(4)){grid-template-columns:repeat(4,1fr)}}
 .host-tabs{position:sticky;top:var(--bar);z-index:4;display:flex;width:100%;margin:var(--s-4) 0 var(--s-4);padding:var(--s-1);background:var(--sunk);border-radius:var(--r);overflow-x:auto}
 .host-tabs [role=tab]{flex:1 0 auto;justify-content:center}
 .host-tabs [role=tab][aria-selected="true"]{background:var(--ink)!important;color:var(--on-ink)!important}
@@ -1850,27 +1853,6 @@ html.updating .layout,html.updating #main{filter:grayscale(1);opacity:.55;pointe
 .dlg-dest-field{display:flex;flex-direction:column;gap:var(--s-1);margin:0}
 .dlg-dest .select select{min-height:40px;font-weight:var(--fw-semi)}
 
-/* the map fills its card: tiles are placed by the layout in dashboard.js (--cols, --rows, data-tier) */
-.hx[hidden]{display:none!important} /* beats every tier's display:flex: a tile past the last whole row the card holds is not drawn */
-.hx .hx-details{display:none}
-.map[data-tier="rich"] .hx{flex-direction:column;justify-content:flex-start;align-items:stretch;gap:var(--s-1);padding:var(--s-2) var(--s-3) var(--s-2) var(--s-3)}
-.map[data-tier="rich"][data-size="xl"] .hx .score{position:static;inset:auto;order:1;justify-content:flex-start;padding:0;font:var(--fw-semi) var(--fs-6)/1 var(--mono);color:var(--ink)}
-.map[data-tier="rich"][data-size="xl"] .hx .score::before{content:none}
-.map[data-tier="rich"][data-size="xl"] .hx .hx-name{order:2;margin-top:auto;font-weight:var(--fw-semi);font-size:var(--fs-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.map[data-tier="rich"] .hx .hx-details{display:flex;flex-direction:column;gap:2px;order:1;min-height:0;overflow:hidden;font:var(--fw-medium) var(--fs-1)/1.3 var(--mono);color:var(--muted)}
-.map[data-tier="rich"] .hx .hx-d{display:block;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.map[data-tier="rich"] .hx .hx-d.hx-cut{visibility:hidden}
-.map[data-tier="rich"] .hx .hx-cve{color:var(--ink)}
-.hx .hx-tag{display:none}
-.map[data-tier="rich"] .hx .hx-tag{display:block;position:absolute;top:8px;right:8px;font:var(--fw-semi) var(--fs-1)/1 var(--mono);font-style:normal;padding:var(--s-1) var(--s-1);border-radius:var(--r-s);background:var(--sunk);color:var(--ink);letter-spacing:0}
-.map[data-tier="rich"] .hx .hx-tag.fire{background:var(--fire);color:var(--on-solid)}
-.map[data-tier="rich"] .hx .hx-tag.smoke{background:var(--smoke);color:var(--on-smoke)}
-.map[data-tier="rich"] .hx .hx-tag.ice{background:var(--ice);color:var(--on-ice)}
-.map[data-lines="1"] .hx-d:nth-child(n+2),.map[data-lines="2"] .hx-d:nth-child(n+3),.map[data-lines="3"] .hx-d:nth-child(n+4),.map[data-lines="4"] .hx-d:nth-child(n+5){display:none!important}
-.map[data-tier="rich"] .hx.fire .hx-name,.map[data-tier="rich"] .hx.smoke .hx-name{color:var(--ink)}
-@media (max-width:999px){#c-map .map{flex:none;height:clamp(200px,60vw,340px)}}
-.map[data-narrow="1"] .hx .hx-why{display:none!important}
-.map[data-lines="5"] .hx-d:nth-child(n+6){display:none!important}
 /* My account: display and alert preferences */
 .prefs{margin-top:var(--s-4)}
 .prefs h2{margin-bottom:2px}
@@ -1945,21 +1927,7 @@ html.updating .layout,html.updating #main{filter:grayscale(1);opacity:.55;pointe
 .gn.has-pod .pod-n{fill:var(--ink)}
 @media (prefers-reduced-motion:reduce){.moon{animation:none}}
 
-/* tile names: the full address for an IP, and the domain a host belongs to under its first label */
-.hx .hx-target{display:none}
-.map[data-size="xl"] .hx .hx-target{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--fs-1);font-weight:var(--fw-medium);margin-top:0}
-.map[data-size="xl"] .hx .hx-name{line-height:1.25}
-.map[data-size="xl"] .hx .hx-name.ip{font-size:var(--fs-1);letter-spacing:0}
 .btn[disabled]:is(.sm,.ghost){background:var(--sunk);color:var(--muted);border-color:var(--line);opacity:1}
-/* hygiene cell in the counter strip: the biggest problems, worst first */
-.strip a.wide{grid-column:span 2}
-.strip .hy-top{list-style:none;margin:var(--s-2) 0 0;padding:0;display:flex;flex-direction:column;gap:var(--s-1)}
-.strip .hy-top li{display:flex;align-items:center;gap:var(--s-2);font:var(--fw-semi) var(--fs-1)/1.3 var(--font);color:var(--ink-2);min-width:0}
-.strip .hy-top li span{font:inherit;text-transform:none;letter-spacing:0;color:inherit;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.strip .hy-top li b{font:var(--fw-semi) var(--fs-1)/1 var(--mono);letter-spacing:0}
-.strip .hy-dot{width:7px;height:7px;border-radius:50%;background:var(--ice);flex:none}
-.strip .sev-critical .hy-dot{background:var(--fire)}.strip .sev-high .hy-dot{background:var(--high)}.strip .sev-medium .hy-dot{background:var(--smoke)}
-.strip .hy-none{color:var(--muted)}
 .strip a small{font:var(--fw-medium) var(--fs-1)/1.3 var(--mono);color:var(--muted)}
 /* a count beside its total ("3 of 186 tracked"), on the number's own line */
 .strip a .of{display:flex;align-items:baseline;gap:var(--s-2);margin:0;min-width:0}
@@ -1974,7 +1942,6 @@ html.updating .layout,html.updating #main{filter:grayscale(1);opacity:.55;pointe
 .strip a{flex:1 1 170px}
 .strip a.wide{flex:2 1 300px}
 @media (max-width:719px){.strip a{flex-basis:140px}.strip a.wide{flex-basis:100%}}
-.strip a#n-oldest.old b{color:var(--fire-ink)}
 .report-export{display:inline-flex;flex-wrap:wrap;align-items:center;gap:var(--s-2) var(--s-3)}
 .report-switch{display:inline-flex;align-items:center;gap:var(--s-2);cursor:pointer}
 .report-switch input{margin:0;min-width:16px;min-height:16px}
@@ -2098,7 +2065,6 @@ html.updating .layout,html.updating #main{filter:grayscale(1);opacity:.55;pointe
 /* ---- live dashboard: one-row counters, wider map tiles, the temperature counts live in the CVE feed card ---- */
 @media (min-width:1000px){
   .panel.ticks{grid-template-columns:minmax(0,2.6fr) minmax(0,4.8fr) minmax(0,3.2fr)}
-  #c-map .map{min-height:420px}
 }
 @media (min-width:720px){
   .strip{flex-wrap:nowrap}
@@ -2118,7 +2084,7 @@ html.updating .layout,html.updating #main{filter:grayscale(1);opacity:.55;pointe
 /* ---- live dashboard: the counters sit under Hosts with open findings instead of in a bar of their own ---- */
 .strip.in-cell{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;margin:0;border:0;border-top:1px solid var(--line);border-radius:0;flex:1 1 auto;align-content:start;background:var(--surface)}
 .strip.in-cell a,.strip.in-cell a.wide{flex:none;min-width:0;padding:var(--s-4) var(--s-5);border-bottom:1px solid var(--line)}
-.strip.in-cell #n-matches,.strip.in-cell #n-coverage,.strip.in-cell #n-oldest{border-right:1px solid var(--line)}
+.strip.in-cell #n-matches,.strip.in-cell #n-coverage{border-right:1px solid var(--line)}
 .strip.in-cell a.wide{grid-column:1/-1}
 .cell-stack>a.cell{flex:none}
 
@@ -2133,10 +2099,7 @@ html.updating .layout,html.updating #main{filter:grayscale(1);opacity:.55;pointe
   .strip.in-cell b{font-size:var(--fs-5)}
   .strip.in-cell span{font-size:var(--fs-1)}
   .strip.in-cell .spark{height:16px;margin-top:var(--s-1)}
-  .strip.in-cell .hy-top{margin-top:var(--s-1);gap:2px}
-  .strip.in-cell .hy-top li{font-size:var(--fs-1)}
 }
-.map[data-slim="1"] .hx .hx-target{display:none}
 
 /* ---- Sentinels page: live cards with a status orb ---- */
 .thinking-orb.asleep{opacity:.45;filter:grayscale(1)}
@@ -2342,14 +2305,7 @@ section.internal[hidden]{display:none}
 }
 
 /* the Live tile that names the longest unfixed issue: two lines at most */
-#s-oldest_note{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--ink-2)!important;margin-top:2px}
-#s-oldest_host{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#s-oldest_host:empty{display:none}
 
-/* the map tile's owner, "Org / Project", under the host name on the tiles roomy enough to name a host */
-.hx .hx-owner{display:none}
-.map[data-size="xl"] .hx .hx-owner:not(:empty){display:block;order:3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:var(--fw-medium) var(--fs-1)/1.3 var(--mono);color:var(--muted);margin-top:2px}
-.map[data-size="xl"] .hx .hx-name,.map[data-size="xl"] .hx .hx-owner{flex:none}
-.map[data-slim="1"] .hx .hx-org{display:none}
 
 /* host page: the host's organization and project, and the move to another project */
 .host-move{margin-top:var(--s-7);padding-top:var(--s-4);border-top:1px solid var(--line)}
@@ -2397,7 +2353,7 @@ section.internal[hidden]{display:none}
 .scannerbar .ab-text p{margin:2px 0 0;white-space:pre-line;overflow-wrap:anywhere}
 .scannerbar .ab-label{font-weight:var(--fw-semi)}
 .scannerbar .ab-more{margin:0;font-size:var(--fs-2)}
-.scannerbar .ab-decision{display:inline-flex;align-items:center;margin-top:var(--s-1);min-height:var(--hit,auto);color:inherit;font-weight:var(--fw-semi);text-decoration:underline}
+.scannerbar .ab-link,.scannerbar .ab-decision{display:inline-flex;margin-right:var(--s-3);align-items:center;margin-top:var(--s-1);min-height:var(--hit,auto);color:inherit;font-weight:var(--fw-semi);text-decoration:underline}
 /* the client address notice (client-address-notice.js): the host nginx lines wrap inside the notice, never widen the page */
 .ca-buttons{display:flex;flex-wrap:wrap;gap:var(--s-1);margin-top:var(--s-1)}
 .ca-lines{max-width:100%;overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:var(--fw-medium) var(--fs-1) var(--mono);margin:var(--s-1) 0 0}
@@ -2440,6 +2396,9 @@ section.internal[hidden]{display:none}
 .cvx-more{margin-top:var(--s-2);font-size:var(--fs-2);color:var(--muted)}.cvx-more summary{cursor:pointer;font-weight:var(--fw-semi)}.cvx-more p{margin-top:var(--s-2)}
 .cvx-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--s-2) var(--s-4);margin:0;font-size:var(--fs-2)}
 .cvx-facts dt{color:var(--muted)}.cvx-facts dd{margin:0;overflow-wrap:anywhere}
+.cvx-cov b{margin-right:var(--s-1)}
+.cvx-cov.outside_limit b{color:var(--smoke-ink)}
+.cvx-needs{margin:var(--s-2) 0 0;padding-left:var(--s-4);font-size:var(--fs-3)}
 .cvx-affected,.cvx-hosts,.cvx-refs{list-style:none;margin:0;padding:0;display:grid;gap:var(--s-2)}
 .cvx-affected li{display:grid;gap:2px;font-size:var(--fs-3);overflow-wrap:anywhere}
 .cvx-hosts li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px var(--s-3);align-items:center;padding:var(--s-2) var(--s-3);border:1px solid var(--line);border-radius:var(--r);border-left-width:4px;border-left-color:var(--ice)}
@@ -2467,10 +2426,6 @@ a.score-label:hover{text-decoration-color:var(--ink)}
 .score-total b{color:var(--ink);font-size:var(--fs-3)}
 .score-detail a:focus-visible,.score-detail summary:focus-visible{outline:2px solid var(--ink);outline-offset:2px;border-radius:var(--r-s)}
 @media (max-width:480px){.score-line{grid-template-columns:36px minmax(0,1fr);gap:var(--s-1) var(--s-2)}}
-.map-tip .tip-sum{margin-top:var(--s-2);padding-top:var(--s-1);border-top:1px solid var(--line);font:var(--fw-semi) var(--fs-1) var(--mono);color:var(--ink)}
-.map-tip .tip-hint{margin-top:var(--s-1);font-size:var(--fs-1);color:var(--muted)}
-.score-dlg .score-detail{margin-top:var(--s-2)}
-.strip .sev-rest .hy-dot{background:var(--clean)}
 .strip #s-coverage_note:empty{display:none}
 
 /* ---- secret detail: a side panel on a desktop, a sheet on a phone ---- */
@@ -2836,19 +2791,19 @@ a.score-label:hover{text-decoration-color:var(--ink)}
 /* Overview: the exposure summary and the live discovery card fit one screen together (1000px and wider) */
 @media (min-width:1000px){
   .panel.ticks{grid-template-columns:minmax(0,4fr) minmax(0,3.4fr) minmax(0,2.6fr)}
-  #c-map .map{min-height:0}
   .ai-cell .agent{min-height:0}
   #c-exposed p{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   .strip.in-cell{display:flex;flex-wrap:wrap;align-content:flex-start}
   .strip.in-cell a,.strip.in-cell a.wide{flex:1 1 30%;border-right:0;border-left:1px solid var(--line);margin-left:-1px}
   .strip.in-cell a.wide{flex:2 1 60%}
-  .strip.in-cell #n-matches,.strip.in-cell #n-coverage,.strip.in-cell #n-oldest{border-right:0}
+  .strip.in-cell #n-matches,.strip.in-cell #n-coverage{border-right:0}
   .hero>.card.discovery{height:auto;display:grid;grid-template-columns:minmax(0,1fr);grid-template-areas:"head" "target" "scan" "graph" "counts" "ticker";grid-template-rows:auto auto auto auto auto auto;align-content:start}
   .discovery>.card-head{grid-area:head}
   .discovery>#d-target{grid-area:target}
   .discovery>#d-scanning{grid-area:scan}
   .discovery>.graph-box{grid-area:graph;flex:none;min-height:0;display:flex}
-  .discovery>.counts{grid-area:counts;margin-top:var(--s-2)}
+  .discovery>.d-foot{grid-area:counts;margin-top:var(--s-2)}
+  .discovery>.d-foot>.counts{margin:0}
   .discovery>.ticker{grid-area:ticker;height:auto;min-height:0;max-height:96px;padding-bottom:var(--s-4)}
   .hero #d-graph{flex:1;height:auto;min-height:clamp(180px,calc(100dvh - 520px),420px)}
 }
@@ -3048,15 +3003,6 @@ a.hr-name{text-underline-offset:2px}
   .wrap:has(#view>.split,#view>.table-page) .page-head:has(>.head-action){position:static;width:auto;height:auto;margin:0 0 var(--s-1);overflow:visible;clip:auto;justify-content:flex-end}
   .wrap:has(#view>.split,#view>.table-page) .page-head:has(>.head-action)>div{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 }
-/* the smallest map tier still names the host and its project (dashboard.js MAP_TIERS "mini"): three short lines, tighter than a card */
-.map[data-tier="mini"] .hx{padding:var(--s-1) var(--s-2) var(--s-1) var(--s-3);gap:2px;justify-content:flex-start}
-.map[data-tier="mini"] .hx .score{font:var(--fw-semi) var(--fs-1)/1.2 var(--mono);color:var(--ink)}
-.map[data-tier="mini"] .hx .score::before{content:none}
-.map[data-tier="mini"] .hx .hx-name{font-size:var(--fs-1);line-height:1.25}
-.map[data-tier="mini"] .hx .hx-target,.map[data-tier="mini"] .hx .hx-org{display:none}
-.map[data-tier="mini"] .hx .hx-owner:not(:empty){margin-top:0;line-height:1.25}
-/* a long "Org / Project" ends in an ellipsis inside the tile instead of running past its edge and being cut mid-letter */
-.map[data-size="xl"] .hx .hx-owner{max-width:100%}
 /* Reporting page: the scope picker, a report card per tab and the list of recent reports */
 .reports-scope{margin-bottom:var(--s-4);max-width:560px}
 .reports-scope select{width:100%;margin-top:var(--s-2)}
@@ -3096,6 +3042,8 @@ a.hr-name{text-underline-offset:2px}
 .report-threat-title{font-weight:var(--fw-semi);overflow-wrap:anywhere}
 .report-threat p{margin:var(--s-1) 0 0;overflow-wrap:anywhere}
 .report-impact{font-weight:var(--fw-semi)}
+.report-action{font-weight:var(--fw-semi);color:var(--ink)}
+.report-threat-detail>summary{cursor:pointer;color:var(--muted);font-size:var(--fs-2);min-height:var(--hit);display:flex;align-items:center}
 .report-impact.bad{color:var(--fire-ink)}.report-impact.warn{color:var(--smoke-ink)}
 
 /* ---- Overview front: the status, four tiles, this week's threats, Fix first, What changed and the folded Health (static/cve/overview.js).
@@ -3142,11 +3090,40 @@ a.hr-name{text-underline-offset:2px}
 .ov-empty[hidden]{display:none}
 /* threats */
 .ov-threats{display:flex;flex-direction:column;gap:var(--s-3)}
-.ov-threat{display:flex;flex-wrap:wrap;gap:var(--s-6);padding:var(--s-5);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-l)}
-.ov-threat-main{flex:3 1 380px;min-width:0;display:flex;flex-direction:column;gap:var(--s-3)}
-.ov-threat h3{font-size:var(--fs-5);letter-spacing:-.01em;line-height:1.3;overflow-wrap:anywhere}
-.ov-threat-text,.ov-fix-line,.ov-cves{margin:0}
-.ov-threat-text{color:var(--ink-2);overflow-wrap:anywhere}
+/* A threat card: the CVE rows on the left, the count and the one primary action on the right, both starting on the card's first line. Every
+   row shares one left edge; the only accent is the fire ink of a count and a confirmed host. */
+.ov-threat{display:grid;grid-template-columns:minmax(0,1fr) 220px;align-items:start;gap:var(--s-6);padding:var(--s-5);background:var(--surface);border:1px solid var(--line);border-radius:var(--r-l)}
+.ov-threat-main{min-width:0;display:flex;flex-direction:column;gap:var(--s-4)}
+.ov-threat h3,.ov-threat h4{margin:0;font-size:var(--fs-4);font-weight:var(--fw-semi);letter-spacing:-.01em;line-height:1.35;overflow-wrap:anywhere}
+.ov-threat-group{color:var(--ink)}
+.ov-cve{display:flex;flex-direction:column;gap:var(--s-2);min-width:0}
+.ov-cve+.ov-cve{padding-top:var(--s-4);border-top:1px solid var(--line)}
+.ov-cve-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--s-1) var(--s-2)}
+.ov-cve-id{font-family:var(--mono);font-size:var(--fs-3);font-weight:var(--fw-semi);color:var(--ink);text-decoration:none;white-space:nowrap}
+.ov-cve-id:hover,.ov-cve-id:focus-visible{text-decoration:underline}
+.ov-cve-title{color:var(--ink);min-width:0}
+.ov-threat-text,.ov-note-line{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
+.ov-note-line{font-size:var(--fs-2);color:var(--muted)}
+.ov-note-steps{margin:0;padding-left:16px;display:grid;gap:4px}
+.ov-hosts{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:minmax(0,1fr) auto auto;column-gap:var(--s-3);border-top:1px solid var(--line)}
+/* every row on the list's own columns (subgrid), so the status and the button line up down the list whatever each row holds */
+.ov-host{grid-column:1 / -1;display:grid;grid-template-columns:subgrid;align-items:center;min-height:40px;padding:var(--s-1) 0;border-bottom:1px solid var(--line)}
+.ov-host>:only-child,.ov-host>:nth-child(2):last-child{grid-column:auto / span 1}
+.ov-host-name{font-weight:var(--fw-medium);color:var(--ink);overflow-wrap:anywhere;min-width:0;text-decoration:underline;text-decoration-color:var(--line-2,var(--line));text-underline-offset:3px}
+.ov-host-name:hover,.ov-host-name:focus-visible{text-decoration-color:currentColor}
+.ov-host-status{font-size:var(--fs-1);color:var(--ink-2);white-space:nowrap}
+.ov-host-status.hot{color:var(--fire-ink);font-weight:var(--fw-semi)}
+.ov-host-done{font-size:var(--fs-1);color:var(--muted)}
+.ov-host.closed .ov-host-name{color:var(--muted);text-decoration:line-through}
+.btn.xs{min-height:28px;padding:0 var(--s-2);font-size:var(--fs-1)}
+.ov-threat-side{display:flex;flex-direction:column;gap:var(--s-2);min-width:0}
+.ov-threat-count{margin:0;font-size:var(--fs-6);font-weight:var(--fw-semi);letter-spacing:-.02em;line-height:1.1;color:var(--fire-ink)}
+.ov-threat-sub{margin:0;font-size:var(--fs-2);color:var(--ink-2)}
+.ov-threat-open{width:100%;justify-content:center;margin-top:var(--s-2)}
+.ov-quiet-link{font-size:var(--fs-2);color:var(--ink-2);align-self:flex-start;min-height:var(--hit);display:inline-flex;align-items:center}
+@media (pointer:coarse){.btn.xs{min-height:var(--hit)}}
+@media (max-width:719px){.ov-threat{grid-template-columns:minmax(0,1fr)}.ov-threat-side{padding-top:var(--s-4);border-top:1px solid var(--line)}.ov-hosts{grid-template-columns:minmax(0,1fr) auto}.ov-host-status{grid-column:1;grid-row:2}.ov-host-close{grid-row:1 / span 2;grid-column:2}}
+.ov-threat-hosts{font-weight:var(--fw-semi);color:var(--fire-ink);overflow-wrap:anywhere}
 .ov-fix-line{font-size:var(--fs-2);color:var(--ink-2)}
 .ov-cves{font:var(--fw-regular) var(--fs-1) var(--mono);color:var(--muted);overflow-wrap:anywhere}
 .ov-badges{display:flex;flex-wrap:wrap;gap:var(--s-2)}
@@ -3158,24 +3135,14 @@ a.hr-name{text-underline-offset:2px}
 .ov-impact-big{font-size:var(--fs-5);font-weight:var(--fw-semi);line-height:1.1}
 .ov-impact-big.hot{font-size:var(--fs-8);letter-spacing:-.02em;color:var(--fire-ink)}
 .ov-impact-text{font-size:var(--fs-2);color:var(--ink-2);overflow-wrap:anywhere}
-/* a count and a project's share of it are links to exactly those hosts: the same type as the text, underlined when pointed at or focused */
 a.ov-impact-big,a.ov-impact-link{color:inherit;text-decoration:none;align-self:flex-start}
 a.ov-impact-big.hot{color:var(--fire-ink)}
 a.ov-impact-big:focus-visible,a.ov-impact-link:focus-visible{text-decoration:underline}
 @media (hover:hover){a.ov-impact-big:hover,a.ov-impact-link:hover{text-decoration:underline}}
 @media (pointer:coarse){a.ov-impact-big{display:flex;align-items:center;min-height:var(--hit);min-width:var(--hit)}}
 .ov-actions-row{display:flex;flex-wrap:wrap;gap:var(--s-2)}
-.ov-folded-wrap{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-l);overflow:hidden}
-.ov-folded>summary,.ov-det>summary{list-style:none;cursor:pointer}
-.ov-folded>summary::-webkit-details-marker,.ov-det>summary::-webkit-details-marker{display:none}
-.ov-folded>summary{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2) var(--s-3);padding:var(--s-3) var(--s-5);min-height:44px}
-.ov-folded-title{font-weight:var(--fw-semi)}
-.ov-folded-note{font-size:var(--fs-2);color:var(--muted)}
-.ov-folded ul{list-style:none;margin:0;padding:0 var(--s-5) var(--s-3)}
-.ov-folded li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:var(--s-1) var(--s-4);padding:var(--s-2) 0;border-top:1px solid var(--line);font-size:var(--fs-2)}
-.ov-folded-what{min-width:0;overflow-wrap:anywhere;color:var(--ink-2)}
-.ov-folded-what strong{color:var(--ink)}
-.ov-folded-detail{font-family:var(--mono);font-size:var(--fs-1);color:var(--muted)}
+.ov-det>summary{list-style:none;cursor:pointer}
+.ov-det>summary::-webkit-details-marker{display:none}
 .ov-chev{flex:none;width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s var(--ease);margin:0 4px}
 details[open]>summary .ov-chev{transform:rotate(45deg)}
 @media (prefers-reduced-motion:reduce){.ov-chev{transition:none}}
@@ -3241,14 +3208,49 @@ a.ov-fix-action.primary:hover{background:var(--ink-2)}
 .ov-det-body .panel{margin-bottom:0;border:0;border-radius:0}
 .ov-det-body .strip.in-cell{border-top:0}
 .ov-det-body .internal{padding:var(--s-4) var(--s-5)}
-.ov-det:has(#n-oldest[hidden]),.ov-det:has(#n-internal[hidden]){display:none}
+.ov-det:has(#n-internal[hidden]){display:none}
 .ov-det-feed .feed-card{margin-top:0!important;border:0;border-radius:0}
 .ov-det-body .trends{margin:0;padding:0 var(--s-4) var(--s-4)}
+/* Health: Post-quantum readiness (static/cve/overview.js paintPq) */
+.ov-pq{display:flex;flex-direction:column;gap:var(--s-3);padding:var(--s-4)}
+.ov-pq>.ov-empty{padding:var(--s-4)}
+.ov-pq p{margin:0}
+.ov-pq-sentence{font-size:var(--fs-2);color:var(--ink-2)}
+.ov-pq-counts{display:flex;flex-wrap:wrap;gap:var(--s-2);margin:0;padding:0;list-style:none}
+.ov-pq-count{display:flex;align-items:baseline;gap:var(--s-2);padding:var(--s-2) var(--s-3);border:1px solid var(--line);border-radius:var(--r-s);font-size:var(--fs-2)}
+.ov-pq-count b{font-size:var(--fs-4);font-weight:var(--fw-semi)}
+.ov-pq-count.pq-ready b{color:var(--ok)}
+.ov-pq-count.pq-classical b{color:var(--smoke)}
+.ov-pq-count.pq-broken b{color:var(--fire)}
+.ov-pq-group{display:flex;flex-direction:column;gap:var(--s-2)}
+.ov-pq-head{display:flex;align-items:baseline;gap:var(--s-2);margin:0;font-size:var(--fs-3);font-weight:var(--fw-semi)}
+.ov-pq-n{font-size:var(--fs-2);color:var(--muted);font-weight:var(--fw-regular)}
+.ov-pq-help{font-size:var(--fs-2);color:var(--muted)}
+.ov-pq-list{margin:0;padding:0;list-style:none;border:1px solid var(--line);border-radius:var(--r-s)}
+.ov-pq-row{display:grid;grid-template-columns:minmax(0,2fr) auto minmax(0,3fr) auto;gap:var(--s-1) var(--s-3);align-items:baseline;padding:var(--s-2) var(--s-3);border-bottom:1px solid var(--line);font-size:var(--fs-2)}
+.ov-pq-row:last-child{border-bottom:0}
+.ov-pq-host{min-width:0;overflow-wrap:anywhere}
+.ov-pq-where,.ov-pq-when{color:var(--muted);white-space:nowrap}
+.ov-pq-what{min-width:0;color:var(--ink-2);overflow-wrap:anywhere}
+.ov-pq-why{font-size:var(--fs-2);color:var(--ink-2)}
+.ov-pq-links{display:flex;flex-wrap:wrap;gap:var(--s-4)}
+@media (max-width:719px){.ov-pq-row{grid-template-columns:minmax(0,1fr) auto}.ov-pq-what{grid-column:1/-1}}
+@media (max-width:1023px),(pointer:coarse){a.ov-pq-host{display:inline-flex;align-items:center;min-height:44px}}
 @media (max-width:719px){.ov-headline{font-size:var(--fs-6)}.ov-kpi-value{font-size:var(--fs-7)}.ov-threat{padding:var(--s-4);gap:var(--s-4)}}
 @media (max-width:1023px),(pointer:coarse){.ov-link,a.ov-fix-other{display:inline-flex;align-items:center;min-height:44px}a.ov-fix-host{display:inline-block;line-height:44px}a.ov-fix-action{min-height:44px}}
 
 .sb-row-mfa,.sb-row .sb-mfa{margin:0}
 .sb-row-mfa{display:flex;gap:var(--s-3);align-items:center;flex-wrap:wrap}
 .sb-row-mfa form{margin:0}
+.sb-row-wpnudge,.sb-row .sb-wpnudge{margin:0}
+.sb-row-wpnudge{display:flex;gap:var(--s-3);align-items:center;flex-wrap:wrap}
+.sb-row-wpnudge .sb-wpnudge{flex:1 1 auto;min-width:0}
+.sb-row-wpnudge .sb-actions{display:flex;gap:var(--s-2);align-items:center;flex-wrap:wrap}
+.sb-row-wpnudge form{margin:0}
 /* the Hygiene list keeps a host name on one line on a wide screen (a bucket name such as name-static.storage.googleapis.com broke in two) */
 @media (min-width:640px){#section[data-kind="hygiene"] .table td[data-label="Host"]{white-space:nowrap;overflow-wrap:normal}}
+/* Crypto readiness (static/cve/crypto.js): the state tiles and the export buttons wrap on a narrow screen */
+.crypto-tiles{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.crypto-tile{display:inline-flex;align-items:center;gap:8px}
+.crypto-exports{display:inline-flex;flex-wrap:wrap;gap:8px}
+.crypto-dates,.crypto-signatures{margin-top:16px}

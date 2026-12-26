@@ -1,13 +1,14 @@
-// The Overview's front: the status sentences, the four tiles, this week's threats, Fix first and What changed.
+// The Overview's front: the status sentences, the four tiles, this week's threats, Fix first, What changed and the Health group's Post-quantum readiness row.
 // One endpoint (GET /cve/api/overview, cveFeed/overview.py) holds all of it, shared for a minute by everyone who sees the same projects; this file draws its
 // answer on the same cadence the page polls its counters, with the same pace and conditional GET (static/cve/poll.js), so an unchanged answer is a 304 and
 // no redraw. Every string that came from a scan or a third-party feed is set with textContent, never as markup, and every link is checked by overview-logic.js.
 // The AI activity box and the Live discovery card are dashboard.js's and are not touched here.
 import { renderKeepingState } from "/staticfiles/cve/keep-state.js";
-import { fmtTime } from "/staticfiles/cve/prefs.js";
+import { fmtDay, fmtTime } from "/staticfiles/cve/prefs.js";
 import { createGet, createPace, every } from "/staticfiles/cve/poll.js";
+import { threatCard } from "/staticfiles/cve/threat-card.js";
 import {
-  allHostsText, changesHref, foldedTitle, impactPanel, kpiHref, pillClass, readLink, rowHref, seeHostsHref, seeHostsText, sentinelText, sparkLabel, sparkPoints, toneClass,
+  allHostsText, changesHref, kpiHref, pillClass, pqCounts, pqDocsHref, pqMore, pqPageHref, pqWhere, rowHref, sentinelText, sparkLabel, sparkPoints, toneClass,
 } from "/staticfiles/cve/overview-logic.js";
 
 const root = document.getElementById("ov");
@@ -90,48 +91,8 @@ if (root) {
   }
 
   // --- threats ------------------------------------------------------------------------
-  function badge(b) {
-    return el("span", `ov-badge ${b.kind || ""}`, b.text);
-  }
-  function threatCard(g) {
-    const art = el("article", "ov-threat");
-    const main = el("div", "ov-threat-main");
-    const badges = el("div", "ov-badges");
-    badges.append(el("span", "ov-badge reach", g.matched ? "Reaches your hosts" : "May reach your hosts"));
-    (g.badges || []).forEach((b) => badges.append(badge(b)));
-    main.append(badges, el("h3", "", g.title));
-    if (g.summary) main.append(el("p", "ov-threat-text", g.summary));
-    if (g.fix) {
-      const p = el("p", "ov-fix-line");
-      p.append(el("strong", "", "Fix:"), ` ${g.fix}`);
-      main.append(p);
-    }
-    if (g.cve_ids && g.cve_ids.length) main.append(el("p", "ov-cves", g.cve_ids.join(" · ")));
-    const side = el("div", "ov-impact");
-    const panel = impactPanel(g);
-    // a count is a link to exactly the hosts it counts, and so is each project's share in the sentence under it (overview-logic.js checked every href)
-    const impactRow = (row, cls) => {
-      const d = el("div", "ov-impact-row");
-      d.append(row.href ? el("a", cls, row.big, { href: row.href }) : el("span", cls, row.big));
-      const text = el("span", "ov-impact-text");
-      row.parts.forEach((p) => text.append(typeof p === "string" ? p : p.href ? el("a", "ov-impact-link", p.text, { href: p.href }) : p.text));
-      d.append(text);
-      return d;
-    };
-    if (panel.matched) side.append(impactRow(panel.matched, "ov-impact-big hot"));
-    if (panel.unknown) side.append(impactRow(panel.unknown, `ov-impact-big${panel.matched ? " small" : " hot"}`));
-    const actions = el("div", "ov-actions-row");
-    const hosts = seeHostsHref(slug, g);
-    const n = g.matched || g.product_only;
-    if (hosts && n) actions.append(el("a", "btn sm", seeHostsText(n), { href: hosts }));
-    const link = readLink(g);
-    if (link) actions.append(el("a", "btn ghost sm", link.label, link.external ? { href: link.href, rel: "noopener noreferrer", target: "_blank" } : { href: link.href }));
-    side.append(actions);
-    art.append(main, side);
-    return art;
-  }
   function paintThreats(t) {
-    $("threats-period").textContent = t.period ? `${t.period} · CISA KEV, new critical CVEs with an exploit${t.note && /Zero Wire/.test(t.note) ? ", Cloudflare Zero Wire" : ""}` : "";
+    $("threats-period").textContent = t.period ? `${t.period} · known exploited CVEs, new critical CVEs with an exploit${t.note && /Zero Wire/.test(t.note) ? ", Cloudflare Zero Wire" : ""}` : "";
     renderKeepingState($("threats-body"), () => {
       const blocks = [];
       const keyed = (node, key) => {
@@ -142,27 +103,10 @@ if (root) {
         keyed(el("p", "ov-empty", "This week's threats could not be read just now. They will be tried again."), "failed");
         return blocks;
       }
-      t.groups.forEach((g, i) => keyed(threatCard(g), `threat-${g.key || i}`));
-      if (t.folded.length) {
-        const d = el("details", "ov-folded", null, { "data-keep-key": "folded" });
-        const sum = el("summary");
-        sum.append(el("span", "ov-chev", null, { "aria-hidden": "true" }), el("span", "ov-folded-title", foldedTitle(t.folded.length)));
-        if (t.folded_note) sum.append(el("span", "ov-folded-note", t.folded_note));
-        const ul = el("ul");
-        t.folded.forEach((f) => {
-          const li = el("li");
-          const what = el("span", "ov-folded-what");
-          what.append(el("strong", "", f.product || "Unknown product"), f.title ? ` ${f.title}` : "");
-          li.append(what, el("span", "ov-folded-detail", f.detail));
-          ul.append(li);
-        });
-        d.append(sum, ul);
-        const wrap = el("div", "ov-folded-wrap");
-        wrap.append(d);
-        keyed(wrap, "folded-wrap");
-      }
-      if (!t.groups.length && !t.folded.length) keyed(el("p", "ov-empty", t.empty || "No new KEV or critical CVEs this week."), "empty");
-      if (t.note && (t.groups.length || t.folded.length)) keyed(el("p", "ov-note", t.note), "note");
+      t.groups.forEach((g, i) => keyed(threatCard(g, slug), `threat-${g.key || i}`));
+      // nothing new affects a host here: one sentence, never a list of what does not
+      if (!t.groups.length) keyed(el("p", "ov-empty", t.empty || "Nothing new this week affects your hosts."), "empty");
+      if (t.note && t.groups.length) keyed(el("p", "ov-note", t.note), "note");
       return blocks;
     });
   }
@@ -246,6 +190,69 @@ if (root) {
     if (href) link.setAttribute("href", href);
   }
 
+  // --- post-quantum readiness (Health group) -------------------------------------------
+  // The internet-facing TLS terminators by key exchange state: the count line adds up to the total, then the hosts of each state (broken today first,
+  // then classical only, the migration work), why it matters and where to read more. A planning item: nothing here is counted anywhere else.
+  function pqRow(r) {
+    const li = el("li", "ov-pq-row");
+    const href = rowHref(r.href);
+    li.append(href ? el("a", "ov-pq-host mono", r.host, { href, title: r.host }) : el("span", "ov-pq-host mono", r.host, { title: r.host }));
+    li.append(el("span", "ov-pq-where", pqWhere(r)));
+    li.append(el("span", "ov-pq-what", r.measured || ""));
+    const when = r.measured_at ? fmtDay(r.measured_at) : "";
+    li.append(when ? el("time", "ov-pq-when", `Measured ${when}`, { datetime: r.measured_at }) : el("span", "ov-pq-when", ""));
+    return li;
+  }
+  function paintPq(p) {
+    const box = $("pq-body");
+    if (!box) return;
+    renderKeepingState(box, () => {
+      const blocks = [];
+      const keyed = (node, key) => {
+        node.setAttribute("data-keep-key", key);
+        blocks.push(node);
+      };
+      if (!p) {
+        keyed(el("p", "ov-empty", "Post-quantum readiness could not be read just now. It will be tried again."), "pq-failed");
+        return blocks;
+      }
+      const c = pqCounts(p);
+      if (p.sentence) keyed(el("p", "ov-pq-sentence", p.sentence), "pq-sentence");
+      if (c.total) {
+        const ul = el("ul", "ov-pq-counts", null, { "aria-label": "Terminators by state" });
+        c.rows.forEach((r) => {
+          const li = el("li", `ov-pq-count pq-${r.state.replace("_", "-")}`, null, { title: (p.help || {})[r.state] || "" });
+          li.append(el("b", "", r.n.toLocaleString("en-US")), el("span", "", r.label));
+          ul.append(li);
+        });
+        keyed(ul, "pq-counts");
+      }
+      if (p.empty) keyed(el("p", "ov-empty", p.empty), "pq-empty");
+      if (p.note) keyed(el("p", "ov-note", p.note), "pq-note");
+      (p.groups || []).forEach((g) => {
+        const sec = el("section", `ov-pq-group pq-${String(g.state).replace("_", "-")}`, null, { "aria-label": g.label });
+        const head = el("h3", "ov-pq-head", null, { title: g.help || "" });
+        head.append(el("span", "", g.label), el("span", "ov-pq-n", String(g.n)));
+        sec.append(head);
+        if (g.help) sec.append(el("p", "ov-pq-help", g.help));
+        const ul = el("ul", "ov-pq-list");
+        (g.rows || []).forEach((r) => ul.append(pqRow(r)));
+        sec.append(ul);
+        const more = pqPageHref(g.more_href);
+        if (g.more) sec.append(more ? el("a", "ov-link ov-pq-more", pqMore(g.more), { href: more }) : el("p", "ov-note", pqMore(g.more)));
+        keyed(sec, `pq-${g.state}`);
+      });
+      if (p.why) keyed(el("p", "ov-pq-why", p.why), "pq-why");
+      const links = el("p", "ov-pq-links");
+      const page = pqPageHref(p.page_href);
+      if (page) links.append(el("a", "ov-link", "Open Crypto readiness", { href: page }));
+      const docs = pqDocsHref(p.docs_url);
+      if (docs) links.append(el("a", "ov-link", "How it is measured", { href: docs, rel: "noopener noreferrer", target: "_blank" }));
+      if (page || docs) keyed(links, "pq-links");
+      return blocks;
+    });
+  }
+
   // --- the poll -----------------------------------------------------------------------
   let drawn = false;
   async function poll() {
@@ -259,6 +266,7 @@ if (root) {
       paintThreats(s.threats);
       paintFix(s.fix_first);
       paintChanged(s.what_changed);
+      paintPq(s.pq_readiness);
       drawn = true;
     } catch (_) {
       if (!drawn) $("status-h").textContent = "The overview could not be read just now.";

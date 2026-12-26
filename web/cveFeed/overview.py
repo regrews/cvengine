@@ -15,6 +15,9 @@
 - ``fix_first``: the first situations of the ranking (``situations.listing``, at most ``FIX_FIRST_SITUATIONS`` read), each line naming its lead finding (``situations.fix_of``: a short action, one sentence, a link straight to that finding), the ones in one project that share a first action
   folded into one row;
 - ``what_changed``: the week's changes of the inventory (new exposure, personal data on pages, certificates, hosts found and retired);
+- ``pq_readiness``: the Health group's Post-quantum readiness row (``crypto_readiness.overview``): the internet-facing TLS terminators by key exchange
+  state, the hosts of each state and why it matters. It reads stored TLS audits only, is kept ``PQ_SECONDS`` under its own key, and changes no other figure
+  here: the planning finding it describes is outside every actionable count (``counts.PLANNING_CHECKS``);
 - ``sentinels``: one line about the live Sentinels and their scan slots, only for an App Admin (the numbers are instance-wide), kept apart from the shared entry;
 - ``updated_at``.
 
@@ -32,7 +35,7 @@ from urllib.parse import quote, urlencode
 from django.utils import timezone
 from tenancy.roles import ALL_PROJECTS
 
-from cveFeed import report_threats, situations, snapshot_cache
+from cveFeed import kev_lists, report_threats, situations, snapshot_cache
 from cveFeed.report_data import clean
 
 logger = logging.getLogger(__name__)
@@ -44,6 +47,7 @@ FIX_FIRST_ROWS = 8
 THREAT_LIMIT = 24  # digest entries read; they are grouped by product below
 SUMMARY_SECONDS = 60
 THREATS_SECONDS = 600  # the digest and its host counts move slowly: they are built less often than the rest
+PQ_SECONDS = 600  # the TLS audit reads each terminator every 14 days: the Post-quantum readiness row is built less often than the rest
 SENTINEL_SECONDS = 30
 STALE_SCAN_DAYS = 7  # no finished scan for this long is said in words
 FOLDED_TITLE = 70
@@ -76,6 +80,18 @@ def plural(n, one, many):
 
 def day_text(day):
     return f'{day:%b} {day.day}'
+
+
+def period_text(first, last):
+    """A span of days in words, such as Nov 27 to Dec 3. Never a dash: a screen reader reads one aloud as a symbol, and the house style leaves it out."""
+    return f'{day_text(first)} to {day_text(last)}'
+
+
+def threats_window(now):
+    """``(start, last_day)`` of this week's threats: ``WINDOW_DAYS`` calendar days ending today, so the subtitle names seven days (Nov 27 to Dec 3),
+    not eight. ``start`` is midnight at the start of the first day; the period handed to ``report_threats.top`` ends after ``last_day``."""
+    first = (now - timedelta(days=WINDOW_DAYS - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return first, now.date()
 
 
 def since_words(base, ref):
@@ -236,18 +252,30 @@ HOST_CLASSES = ((situations.PROVEN, 'proven'), (situations.LIKELY, 'likely'), (s
 NEEDS_CLASSES = ('proven', 'likely', 'hygiene')  # the hosts that need a person soon
 
 
-def host_class(n):
-    """What a host of the ranking is counted as, from its items per tier ``n``: the first of proven, likely, hygiene, exposure and minor it has, or None.
-    The one rule behind ``host_counts`` and the hosts the email lists under each count (``cveFeed.needs_now``), so a count and its list never differ."""
+def host_class(n, c=None):
+    """What a host of the ranking is counted as: the first of proven, likely, hygiene, exposure and minor it has, or None. ``c`` is the host's findings
+    by what each asks of the reader (``situations.row_class``, the ranking's ``c``): with it, proven means a confirmed finding (a check reproduced it or
+    cvENGINE observed it, it is not configuration hygiene, and it is on a name the company runs), likely a likely finding on such a name, hygiene a
+    setting to fix, and a host whose only such findings sit on a vendor's shared platform or a bucket of unknown owner is ``check_owner``, which no
+    headline counts. Without ``c`` (a ranking cached by an older release) the tiers ``n`` decide. The one rule behind ``host_counts``, the hosts the
+    email lists under each count (``cveFeed.needs_now``) and the report brief (``cveFeed.report_brief``), so a count and its list never differ."""
+    if c is not None:
+        for key, name in ((situations.CONFIRMED_CLASS, 'proven'), (situations.LIKELY_CLASS, 'likely'), (situations.HYGIENE_CLASS, 'hygiene'),
+                          (situations.CHECK_OWNER_CLASS, 'check_owner')):
+            if c.get(key):
+                return name
+        n = {**n, situations.PROVEN: 0, situations.LIKELY: 0, situations.HYGIENE: 0}
     return next((name for tier, name in HOST_CLASSES if n[tier]), None)
 
 
 def host_counts(groups):
     """Hosts of the ranking by what leads them, counted once each (``host_class``): ``proven``, ``likely`` (findings that look real, none proven), ``hygiene``
-    (high hygiene only), ``exposure`` and ``minor``. ``needs`` is the first three: the hosts that need a person soon."""
+    (settings only), ``check_owner`` (findings only on a vendor's platform or a bucket of unknown owner), ``exposure`` and ``minor``. ``needs`` is the first
+    three: the hosts that need a person soon."""
     c = {name: 0 for _, name in HOST_CLASSES}
+    c['check_owner'] = 0
     for g in groups:
-        name = host_class(g['n'])
+        name = host_class(g['n'], g.get('c'))
         if name:
             c[name] += 1
     c['needs'] = sum(c[k] for k in NEEDS_CLASSES)
@@ -332,10 +360,10 @@ def _short_title(entry):
 
 
 def _item_line(entry):
-    """"KEV Nov 20 · 0 hosts": what made it news and how many hosts it reaches."""
+    """"Known exploited Nov 20 · 0 hosts": what made it news and how many hosts it reaches."""
     n = entry['matched'] + entry['product_only']
     if entry.get('kev_added'):
-        why = f"KEV {day_text(date.fromisoformat(entry['kev_added'][:10]))}"
+        why = f"Known exploited {day_text(date.fromisoformat(entry['kev_added'][:10]))}"
     elif entry['source'] == 'zero_wire':
         why = 'Zero Wire'
     else:
@@ -370,13 +398,25 @@ def _group_title(product, entries):
     leading entry, the first that reaches a host by version, "plus N more advisories" for the rest, never a count of entries that reads as a count of flaws."""
     n = len(entries)
     if n == 1:
-        return _entry_title(product, entries[0])
+        e = entries[0]
+        info = (e.get('cves') or [None])[0]
+        if len(e.get('cve_ids') or []) == 1 and info and info.get('title'):  # one CVE: its id and its own plain title
+            return f"{e['cve_ids'][0]}: {info['title']}"
+        return _entry_title(product, e)
     if not all(len(e.get('cve_ids') or []) == 1 for e in entries) or len({c for e in entries for c in e['cve_ids']}) != n:
+        # several advisories (a briefing and a CVE, or two briefings) about the same CVEs: the title names the CVEs, never "plus N more advisories"
         lead = next((e for e in entries if e.get('matched') or e.get('confirmed')), entries[0])
-        more = n - 1
-        return f"{_entry_title(product, lead)}, plus {more:,} more advisor{'y' if more == 1 else 'ies'}"
+        ids = []
+        for e in entries:
+            ids += [c for c in e.get('cve_ids') or [] if c not in ids]
+        info = next((c for e in entries for c in e.get('cves') or [] if c.get('id') == (ids or [''])[0]), None)
+        if len(ids) == 1:
+            return f"{ids[0]}: {info['title']}" if info and info.get('title') else f'{ids[0]}: {_short_title(lead)}'
+        if ids:
+            return f"{product}: {plural(len(ids), 'CVE', 'CVEs')}" if product else f"{_short_title(lead)} ({plural(len(ids), 'CVE', 'CVEs')})"
+        return _entry_title(product, lead)
     cvss = [e['cvss'] for e in entries if e.get('cvss') is not None]
-    kev = sum(1 for e in entries if e.get('kev_added') or 'CISA KEV' in ' '.join(e.get('badges') or []))
+    kev = sum(1 for e in entries if e.get('kev_added') or any(kev_lists.is_badge(b) for b in e.get('badges') or []))
     if cvss and all(c >= 9.0 for c in cvss) and len(cvss) == n:
         text = f"{word(n)} critical flaws"
     else:
@@ -389,13 +429,16 @@ def _group_title(product, entries):
 def _group(product_key, entries, names, many_projects):
     first = entries[0]
     product = (first.get('product') or '').replace('"', '')
-    matched, confirmed, unknown = set(), set(), set()
+    matched, confirmed, unknown, affected = set(), set(), set(), set()
     for e in entries:
         hosts = e.get('_hosts') or {}
         matched |= hosts.get('matched', set())
         confirmed |= hosts.get('confirmed', set())
         unknown |= hosts.get('product_only', set())
+        affected |= hosts.get('affected', set())
     unknown -= matched
+    if not any('affected' in (e.get('_hosts') or {}) for e in entries):  # entries not built by report_threats.top: every host they name reaches
+        affected = matched | confirmed | unknown
     cve_ids = []
     for e in entries:
         for c in e.get('cve_ids') or []:
@@ -409,7 +452,7 @@ def _group(product_key, entries, names, many_projects):
             if b.startswith('CVSS') or b in seen or b == 'Cloudflare Zero Wire':
                 continue
             seen.add(b)
-            badges.append({'text': b, 'kind': 'kev' if 'KEV' in b else 'epss' if 'EPSS' in b else 'other'})
+            badges.append({'text': b, 'kind': 'kev' if kev_lists.is_badge(b) else 'epss' if 'EPSS' in b else 'other'})
     if all(e.get('remote_no_login') for e in entries):
         badges.append({'text': 'Remote, no login', 'kind': 'remote'})
     if any(e['source'] == 'zero_wire' for e in entries):
@@ -417,8 +460,28 @@ def _group(product_key, entries, names, many_projects):
     summaries = []
     for e in entries:
         s = _first_sentence(e.get('summary') or '') if len(entries) > 1 else clean(e.get('summary') or '', 400)
+        s = report_threats.plain_text(s, 400)  # a feed's "Prioritize patching." says nothing about the flaw: never shown
         if s and s not in summaries:
             summaries.append(s)
+    cves, per_cve = [], {}
+    for e in entries:  # one row per CVE, whichever advisories named it; the hosts each is open on are filled in by host_links
+        for c in e.get('cves') or []:
+            if c.get('id') and c['id'] not in per_cve:
+                cves.append({**c, 'href': cve_href(c['id']), 'hosts': [], 'host_total': 0, 'patch_unknown': False, 'microsoft': False})
+                per_cve[c['id']] = {}
+        for cid, detail in (e.get('_per_cve') or {}).items():
+            merged = per_cve.setdefault(cid, {})
+            for key, row in detail.items():
+                old = merged.get(key)
+                merged[key] = dict(row) if old is None else {'ids': old['ids'] + [i for i in row['ids'] if i not in old['ids']],
+                                                               'confirmed': old['confirmed'] or row['confirmed'], 'likely': old['likely'] and row['likely'],
+                                                               'patch_unknown': old['patch_unknown'] and row['patch_unknown'],
+                                                               'microsoft': old['microsoft'] or row['microsoft']}
+    for c in cves:
+        rows = per_cve.get(c['id']) or {}
+        c['host_total'] = len(rows)
+        c['patch_unknown'] = bool(rows) and all(r['patch_unknown'] for r in rows.values())
+        c['microsoft'] = any(r['microsoft'] for r in rows.values())
     summary = clean(' '.join(summaries), 600)
     fixed = []
     for e in entries:
@@ -426,6 +489,11 @@ def _group(product_key, entries, names, many_projects):
             if v not in fixed:
                 fixed.append(v)
     fix = f"update {product} to {_or_list(fixed[:6])}." if fixed and product else ''
+    lead = min(entries, key=report_threats.risk_key) if all('tier' in e for e in entries) else first
+    if len(entries) == 1 or not (fixed and product):
+        action = lead.get('action') or ''
+    else:  # several advisories of one product: one update covers them on every host the group reaches
+        action = report_threats.action(product, fixed, cve_ids, len(affected), len(confirmed))
     zero = next((e for e in entries if e['source'] == 'zero_wire' and e.get('link')), None)
     named, seen_hosts = [], set()
     for e in entries:  # the hosts an entry was found on, when the caller asked for them (the email does; the Overview shows counts)
@@ -437,12 +505,14 @@ def _group(product_key, entries, names, many_projects):
     return {
         'key': product_key or (cve_ids[0] if cve_ids else first['title'][:40]), 'product': product, 'title': _group_title(product, entries), 'summary': summary, 'fix': fix,
         'cve_ids': cve_ids[:12], 'badges': badges, 'items': len(entries), 'matched': len(matched), 'confirmed': len(confirmed), 'product_only': len(unknown),
+        'affected': len(affected), 'tier': lead.get('tier') or '', 'action': action,
         'hosts': named, 'fixed_in': fixed[:6], 'by_project': {'matched': _project_breakdown(matched, names), 'product_only': _project_breakdown(unknown, names)} if many_projects else None,
         'hosts_query': hosts_query, 'links': None, 'link': zero['link'] if zero else None, 'link_label': 'Read the Zero Wire briefing' if zero else '',
-        'all_kev': all(e.get('kev_added') or 'CISA KEV' in ' '.join(e.get('badges') or []) for e in entries),
+        'all_kev': all(e.get('kev_added') or any(kev_lists.is_badge(b) for b in e.get('badges') or []) for e in entries),
         'all_critical': bool(cvss) and len(cvss) == len(entries) and all(c >= 9.0 for c in cvss),
         'lines': [{'product': e.get('product') or '', 'title': _short_title(e), 'detail': _item_line(e)} for e in entries],
-        '_keys': {'matched': matched, 'product_only': unknown, 'cve_ids': cve_ids},
+        'cves': cves[:12], 'host_rows': [],
+        '_keys': {'matched': matched, 'product_only': unknown, 'cve_ids': cve_ids, 'per_cve': per_cve},
     }
 
 
@@ -450,10 +520,49 @@ def _or_list(items):
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} or {items[-1]}"
 
 
+def cve_href(cve_id, base=''):
+    """The CVE's own page (the CVE explorer opened on it): every surface that names a CVE links it here."""
+    return f"{base}/cve/cves/?id={quote(cve_id, safe='')}"
+
+
+def host_href(slug, name, base=''):
+    """A host's own page, selected (static/cve/links.js ``hostHref``): every surface that names a host links it here."""
+    return f"{base}/cve/{quote(slug, safe='')}/hosts/?host={quote(name, safe='')}"
+
+
+CVE_HOSTS = 25  # hosts listed under one CVE of a card; the row says how many in all
+
+
+def cve_hosts(groups, labels, slugs):
+    """Fill each CVE row of ``groups`` with ``hosts``: ``[{host, project, slug, href, status, match_ids}]``, every machine the CVE is open on (from the
+    digest's match rows, ``_keys.per_cve``), confirmed first; ``status`` is ``confirmed`` (a check reproduced it), ``likely`` (it stands on a version or
+    patch level that cannot be read from outside) or ``version`` (the version read is inside the range). A machine of a project without a slug here, or
+    with no name, is counted in ``host_total`` and never named."""
+    for g in groups:
+        keys = sorted((g['_keys'].get('matched') or set()) | (g['_keys'].get('product_only') or set()), key=str)
+        g['host_rows'] = [{'host': labels[k]['host'], 'project': labels[k]['project'], 'href': host_href(slugs[_project_of(k)], labels[k].get('name') or labels[k]['host'])}
+                          for k in keys if k in labels and _project_of(k) in slugs][:CVE_HOSTS]
+        per_cve = (g.get('_keys') or {}).get('per_cve') or {}
+        for c in g.get('cves') or []:
+            rows = per_cve.get(c['id']) or {}
+            order = sorted(rows, key=lambda k: (not rows[k]['confirmed'], rows[k]['likely'], str(k)))
+            hosts = []
+            for key in order:
+                label, slug = labels.get(key), slugs.get(_project_of(key))
+                if not label or not slug or len(hosts) >= CVE_HOSTS:
+                    continue
+                r = rows[key]
+                hosts.append({'host': label['host'], 'project': label['project'], 'slug': slug, 'href': host_href(slug, label.get('name') or label['host']),
+                              'status': 'confirmed' if r['confirmed'] else 'likely' if r['likely'] else 'version', 'match_ids': sorted(r['ids'])[:20]})
+            c['hosts'] = sorted(hosts, key=lambda h: ({'confirmed': 0, 'version': 1, 'likely': 2}[h['status']], h['host'].lower()))
+
+
 def threat_groups(entries, names, many_projects, links=None):
-    """``(groups, folded)`` from digest entries (with ``_hosts``): entries of one product are one group, a group that reaches a host first (most hosts first), then the
-    rest in the digest's order; a group that reaches no host is folded into ``folded`` as one line per entry. ``links``: a function given the groups that reach a
-    host while they still hold their host keys (``host_links``, which gives each its links to the Hosts page); without it ``links`` stays None."""
+    """``(groups, folded)`` from digest entries (with ``_hosts``): entries of one product are one group, ordered by the real risk of their leading entry
+    (``report_threats.risk_key``: confirmed on a host, then CISA KEV with a match, then critical with a match, then a briefing matched by product), more hosts
+    first within a tier. ``report_threats.top`` returns only entries that affect a host of the scope, so ``folded`` (lines for groups that reach no host) is
+    empty for its entries and no surface shows it. ``links``: a function given the groups while they still hold their host keys (``host_links``, which gives
+    each its links to the Hosts page); without it ``links`` stays None."""
     order, by = [], {}
     for e in entries:
         key = _product_key(e) or f"entry:{e.get('title')}"
@@ -462,9 +571,11 @@ def threat_groups(entries, names, many_projects, links=None):
             order.append(key)
         by[key].append(e)
     groups = [_group(None if k.startswith('entry:') else k, by[k], names, many_projects) for k in order]
-    live = [g for g in groups if g['matched'] or g['product_only']]
-    live.sort(key=lambda g: (not g['matched'], -g['matched'], -g['product_only']))  # a stable sort: the digest's order breaks ties
-    folded = [line for g in groups if not (g['matched'] or g['product_only']) for line in g['lines']]
+    reaches = [g['affected'] or g['matched'] for g in groups]
+    live = [g for g, on in zip(groups, reaches) if on]
+    rank = {t: i for i, t in enumerate(report_threats.TIERS)}
+    live.sort(key=lambda g: (rank.get(g['tier'], len(rank)), -(g['affected'] or g['matched'])))  # a stable sort: the digest's order breaks ties
+    folded = [line for g, on in zip(groups, reaches) if not on for line in g['lines']]
     if links and live:
         links(live)
     for g in groups:  # the host keys and project ids are internal: never serialised
@@ -535,7 +646,12 @@ def host_links(groups, ids, slugs, labels_of=None):
             for part in _by_project(g['_keys'][bucket]).values():
                 if len(part) <= LINK_NAMES:
                     wanted |= part
+    for g in groups:  # the machines each CVE row names (cve_hosts), at most CVE_HOSTS of each, and the card's own hosts
+        wanted |= set(sorted(g['_keys']['matched'] | g['_keys']['product_only'], key=str)[:CVE_HOSTS])
+        for rows in ((g.get('_keys') or {}).get('per_cve') or {}).values():
+            wanted |= set(sorted(rows, key=str)[:CVE_HOSTS * 2])
     labels = labels_of(wanted) if wanted else {}
+    cve_hosts(groups, labels, slugs)
     for g in groups:
         links = {}
         for bucket, words in _BUCKETS:
@@ -553,24 +669,24 @@ def host_links(groups, ids, slugs, labels_of=None):
 
 def _threats(ids, label, names, now, slugs=None):
     """The digest of the week, grouped (cached ``THREATS_SECONDS``, see the module text)."""
-    start, end = now - timedelta(days=WINDOW_DAYS), now
+    start, last_day = threats_window(now)
+    end = now
+    period = period_text(start.date(), last_day)
     scope = SimpleNamespace(ids=list(ids), label=label)
     try:
-        entries, note = report_threats.top(scope, start, end + timedelta(days=1), limit=THREAT_LIMIT, keep_hosts=True)  # the period ends at a day: today's KEV additions count
+        entries, note = report_threats.top(scope, start, end + timedelta(days=1), limit=THREAT_LIMIT, keep_hosts=True, with_hosts=True)  # the period ends at a day: today's KEV additions count
     except Exception:  # noqa: BLE001 - the section is a bonus: a failure in it never stops the page (as in the email)
         logger.warning('could not build the threats of the week', exc_info=True)
-        return {'groups': [], 'folded': [], 'folded_note': '', 'period': f'{day_text(start.date())} – {day_text(end.date())}', 'note': '', 'empty': '', 'failed': True}
+        return {'groups': [], 'folded': [], 'folded_note': '', 'period': period, 'note': '', 'empty': '', 'failed': True}
 
     def links(live):
         try:
             host_links(live, ids, slugs or {})
         except Exception:  # the cards still show their counts: a count without its link is drawn as plain text
             logger.warning('could not link the threats of the week to their hosts', exc_info=True)
-    groups, folded = threat_groups(entries, names, len(ids) > 1, links=links)
-    all_kev = bool(folded) and all('KEV' in f['detail'] for f in folded)
-    return {'groups': groups, 'folded': folded, 'folded_note': 'all added to CISA KEV this week' if all_kev else '',
-            'period': f'{day_text(start.date())} – {day_text(end.date())}', 'note': note,
-            'empty': '' if (groups or folded) else 'No new KEV or critical CVEs this week.'}
+    groups, _ = threat_groups(entries, names, len(ids) > 1, links=links)
+    # only what affects a host here is listed (report_threats.top); nothing about what does not
+    return {'groups': groups, 'folded': [], 'folded_note': '', 'period': period, 'note': note, 'empty': '' if groups else report_threats.empty_sentence('week')}
 
 
 def _cached_threats(ids, label, names, now, slugs=None):
@@ -657,7 +773,9 @@ def _fix_row(members, position):
     row = {'rank': position, 'situation_rank': first['rank'], 'title': first['host'], 'also': '', 'others': [], 'hosts': [first['host']], 'n': 1, 'lead': lead,
            'chip': CONFIRMED_SETTING if lead != first['lead'] else CHIPS[lead], 'chip_kind': 'confirmed' if lead != first['lead'] else lead, 'project': first['project'], 'project_name': first['project_name'], 'reason': text, 'reason_full': full,
            'more': max(0, int(counts.get(first['lead']) or 0) - 1), 'action': label, 'link': fix.get('link') or first['host_link'],
-           'internal': first['internal']}
+           'internal': first['internal'],
+           # what the emergency email's rule (cveFeed.emergency_rule) calls the lead host's emergency, '' for none: the same rule the email sends by
+           'emergency': next((m.get('emergency') for m in members if m.get('emergency')), '')}
     if n == 1:
         return row
     names = [m['host'] for m in members]
@@ -792,6 +910,22 @@ def sentinels(now=None):
         return None
 
 
+# ------------------------------------------------------------------------------------------------------------------------ post-quantum readiness
+
+def _pq_readiness(ids, slugs):
+    from cveFeed import crypto_readiness
+    try:
+        return crypto_readiness.overview(ids, slugs=slugs)
+    except Exception:  # noqa: BLE001 - one folded row of the page, never worth a failed poll
+        logger.exception('could not build the post-quantum readiness row')
+        return None
+
+
+def _cached_pq(ids, slugs):
+    scope = snapshot_cache.scope_hash('overview-pq', list(ids))
+    return snapshot_cache.snapshot('overview-pq', scope, lambda: _pq_readiness(ids, slugs), PQ_SECONDS)['payload']
+
+
 # ------------------------------------------------------------------------------------------------------------------------ the result
 
 def build(ids, live=None, now=None, label=''):
@@ -810,7 +944,7 @@ def build(ids, live=None, now=None, label=''):
     status = status_block(hosts, counts, situations.last_scan(ids) if hosts else None, now, next((g for g in threats['groups'] if g['matched']), None),
                           next(k for k in tiles if k['key'] == 'exposed'))
     return {'status': status, 'kpis': tiles, 'threats': threats, 'fix_first': _fix_first(ids, groups, hosts, {p['id']: (p['slug'], p['name']) for p in projects}), 'what_changed': what_changed(ids, tiles, now),
-            'updated_at': now.isoformat(), 'projects': len(ids)}
+            'pq_readiness': _cached_pq(ids, slugs), 'updated_at': now.isoformat(), 'projects': len(ids)}
 
 
 def summary(ids, live=None, sentinels_too=False, now=None, label=''):
@@ -820,7 +954,8 @@ def summary(ids, live=None, sentinels_too=False, now=None, label=''):
         return {'status': {'tone': 'smoke', 'pill': 'Not scanned yet', 'state': 'new', 'headline': 'Nothing has been scanned yet.',
                            'sub': 'Add a target to start a first look; hosts appear here as they are found.'}, 'kpis': [], 'threats': {'groups': [], 'folded': [], 'folded_note': '', 'period': '', 'note': '',
                 'empty': 'No new KEV or critical CVEs this week.'}, 'fix_first': {'state': 'unscanned', 'hosts': 0, 'total': 0, 'needs': 0, 'rows': [], 'counts': {}},
-                'what_changed': {'since': None, 'lines': []}, 'updated_at': timezone.now().isoformat(), 'projects': 0, 'sentinels': None}
+                'what_changed': {'since': None, 'lines': []}, 'pq_readiness': None, 'updated_at': timezone.now().isoformat(), 'projects': 0,
+                'sentinels': None}
     scope = snapshot_cache.scope_hash('overview', ids)  # the live figures are not part of the key: an entry is at most SUMMARY_SECONDS old whatever they were
     payload = dict(snapshot_cache.snapshot('overview', scope, lambda: build(ids, live, now, label), SUMMARY_SECONDS)['payload'])
     payload['sentinels'] = sentinels(now) if sentinels_too else None

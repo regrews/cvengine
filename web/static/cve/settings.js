@@ -1,5 +1,6 @@
 // Admin settings: AI, API keys, Tailscale, OpenVAS, notifications, email, scan policy, proxy. Superuser only (the API enforces it).
 // DOM is built with textContent / value only; secrets are write-only (blank keeps the stored value).
+import { apiErrorText, readableMessage } from "/staticfiles/cve/api-error.js";
 import { ask, details } from "/staticfiles/cve/ui.js";
 import { noteBuild } from "/staticfiles/cve/sitewatch.js";
 import { askScannerPlan } from "/staticfiles/cve/scanner-plan.js";
@@ -41,11 +42,13 @@ async function api(method, path, body) {
   } catch (_) {
     /* empty */
   }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(apiErrorText(data, res.status)), { status: res.status, data });
   return data;
 }
 
 function toast(message, isError = false) {
+  // an error never shows a bare code ("updates_managed") or nothing at all: the plain sentence stands in
+  if (isError) message = readableMessage(message instanceof Error ? message.message : message);
   const t = el("div", `toast${isError ? " err" : ""}`, message, {
     role: "status",
   });
@@ -129,6 +132,9 @@ function reviewerPanel(r, markDirty) {
   const hostOn = check("Review whole hosts with the AI (one AI call per changed host)", r.host_review_enabled);
   const hostClose = check("Let the host review close false positives by itself (off: a person closes them, with one click on the host page)", r.host_review_auto_close);
   const hostDaily = text(r.host_review_daily_max, { type: "number", min: "0", max: "20000" });
+  // the server's review policy (issue 1159): plain text appended to the prompts of the AI stages that judge findings, after the built-in guidance. Empty = none.
+  const policy = el("textarea", "", null, { rows: "5", maxlength: String(r.review_policy_max || 4000), "aria-label": "Review policy for the whole server" });
+  policy.value = r.review_policy || "";
   // what the AI may do on each project: recommend only (the default), start safe read-only steps by itself, or nothing. The same setting as on a host page.
   const HOST_MODES = [["recommend", "Recommend only"], ["auto", "Automatic"], ["off", "Off"]];
   const projectModes = el("div", "host-review-projects", null, { style: "display:grid;gap:8px;margin-top:8px" });
@@ -171,6 +177,9 @@ function reviewerPanel(r, markDirty) {
     field("Findings reviewed per day at most", daily),
     field("Operations check hours (UTC, comma separated)", hours),
     tmplOn.wrap,
+    el("h3", "sec", "Review policy"),
+    el("p", "note", "Optional plain text that tells the AI reviewer what counts as enough evidence here, for example what a false positive looks like on your hosts. It is added after the built-in rules, which still decide how scanned data is treated and the answer format. Organizations and projects can add their own policies in Administration; the most specific one wins. Only a person can change this text. Leave it empty for the built-in rules alone."),
+    field("Review policy for the whole server (4000 characters at most)", policy),
     el("h3", "sec", "AI review of whole hosts"),
     el("p", "note", "The AI reads every open finding of a host together, says which look real and which look like false positives, and picks one next step. It is off until you turn it on. Every review is an AI call that your AI provider bills you for (up to the daily limit below), so it stays off on a fresh install and after an update. Each project then chooses on the host page whether the AI only recommends a step (the default) or starts safe read-only steps by itself."),
     hostOn.wrap,
@@ -188,6 +197,7 @@ function reviewerPanel(r, markDirty) {
       const list = hours.value.split(",").map((h) => h.trim()).filter(Boolean).map(Number);
       return { enabled: on.box.checked, auto_close: close.box.checked, review_daily_max: Number(daily.value), ops_hours: list,
         template_validation_enabled: tmplOn.box.checked, host_review_enabled: hostOn.box.checked, host_review_auto_close: hostClose.box.checked, host_review_daily_max: Number(hostDaily.value),
+        review_policy: policy.value,
         ...(chosen.size ? { host_review_modes: Object.fromEntries(chosen) } : {}) };
     },
   };
@@ -376,8 +386,12 @@ const sections = {
       max: "100000",
     });
     const guideDaily = text(s.cve_guidance_daily, { type: "number", min: "0", max: "100000" });
+    const aliasDaily = text(s.alias_names_per_day ?? 300, { type: "number", min: "0", max: "5000" });
     const monthlyBudget = text(s.monthly_budget_usd ?? "", { type: "number", min: "0", max: "1000000", step: "0.01", placeholder: s.budget && s.budget.monthly_source === "env" ? `${s.budget.monthly_usd} (from .env)` : "no limit" });
     const dailyBudget = text(s.daily_budget_usd ?? "", { type: "number", min: "0", max: "1000000", step: "0.01", placeholder: s.budget && s.budget.daily_source === "env" ? `${s.budget.daily_usd} (from .env)` : "no limit" });
+    const checkShare = text(s.check_writing_share ?? "", { type: "number", min: "0", max: "50", step: "1", placeholder: s.budget && s.budget.check_share != null ? `${s.budget.check_share} (default)` : "15 (default)" });
+    // the share of the daily dollars and of each hand-out kept for detection records and template drafts (ai_budget.check_share): one sentence from the server
+    const checkNote = el("p", "note ai-check-share", (s.budget && s.budget.check_line) || "");
     const budgetNote = el("p", "note ai-budget", "", { role: "status", "aria-live": "polite" });
     const drawBudget = () => {
       const b = s.budget || {};
@@ -387,8 +401,18 @@ const sections = {
     drawBudget();
     const gp = s.cve_guidance;
     const guideNote = el("p", "note", gp
-      ? `${gp.cves.toLocaleString()} CVEs: guidance written by rules for ${gp.rules.toLocaleString()}, by the model for ${gp.ai.toLocaleString()}, by a person for ${gp.manual.toLocaleString()}. ${gp.local_only.toLocaleString()} are only usable from the host itself and never matched. ${gp.ai_pending.toLocaleString()} still wait for the model${gp.days_left ? `: about ${gp.days_left.toLocaleString()} day${gp.days_left === 1 ? "" : "s"} at ${gp.daily_budget.toLocaleString()} a day` : ""}. The model handled ${gp.ai_last_day.toLocaleString()} in the last day.`
+      ? `${gp.cves.toLocaleString()} CVEs: guidance written by rules for ${gp.rules.toLocaleString()}, by the model for ${gp.ai.toLocaleString()}, by a person for ${gp.manual.toLocaleString()}. ${gp.local_only.toLocaleString()} are only usable from the host itself and never matched. ${gp.ai_pending.toLocaleString()} still wait for the model${gp.days_left ? `: about ${gp.days_left.toLocaleString()} day${gp.days_left === 1 ? "" : "s"} at the pace of the last day` : ""}. In the last day the model answered ${(gp.ai_answered_last_day ?? 0).toLocaleString()} and ${gp.ai_last_day.toLocaleString()} were asked, of a limit of ${gp.daily_budget.toLocaleString()} a day.${gp.bank ? ` ${gp.bank.toLocaleString()} of the model's records came from the shared check bank and were checked on import${gp.bank_saving_usd != null ? `, saving about $${gp.bank_saving_usd} at your model's price` : ""}.` : ""}`
       : "CVE guidance progress is not available yet.");
+    // product name mappings written by AI and checked by rules (alias_author.settings_summary): the held and refused ones with their reasons
+    const nm = s.name_mappings;
+    const mapNote = el("div", "note ai-name-mappings");
+    if (nm) {
+      mapNote.append(el("p", "note", nm.line));
+      if (nm.scope_line) mapNote.append(el("p", "note", nm.scope_line));
+      for (const row of nm.listed || []) {
+        mapNote.append(el("p", "note", `${row.status === "held" ? "Held" : "Refused"}: ${row.vendor} ${row.product}${row.names.length ? ` (${row.names.join(", ")})` : ""}. ${row.reason}`));
+      }
+    }
     const guideNow = text("200", { type: "number", min: "1", max: "5000", "aria-label": "How many CVEs to write guidance for now" });
     const guideRun = button("Write now", async () => {
       const r = await api("POST", "cve_guidance/run", { count: guideNow.value });
@@ -442,6 +466,7 @@ const sections = {
       const saved = await api("PUT", "ai", {
         ...values,
         cve_guidance_daily: guideDaily.value,
+        alias_names_per_day: aliasDaily.value,
         plan_daily_total: planTotal.value,
         plan_daily_per_project: planProject.value,
         provider: provider.value,
@@ -451,6 +476,7 @@ const sections = {
         use_bulk_model: useBulk.box.checked,
         monthly_budget_usd: monthlyBudget.value,
         daily_budget_usd: dailyBudget.value,
+        check_writing_share: checkShare.value,
         api_key: key.value,
         base_url: base.value,
         enabled: enabled.box.checked,
@@ -573,6 +599,8 @@ const sections = {
       enabled.wrap,
       field("AI budget per month, US dollars (empty: no limit, or the .env value)", monthlyBudget),
       field("AI budget per day, US dollars (optional)", dailyBudget),
+      field("Reserved for writing checks, percent of the day (0 to 50; empty: the default)", checkShare),
+      checkNote,
       budgetNote,
       field("Validation planning requests per day, all projects", planTotal),
       field("Validation planning requests per day, one project", planProject),
@@ -582,6 +610,11 @@ const sections = {
         const row = el("div", "tools guide-now", null, { "data-nodirty": "" });
         row.append(el("span", "note", "Or, from what is left of today's budget, write the next"), guideNow, el("span", "note", "CVEs now"), guideRun);
         f.append(row);
+        return f;
+      })(),
+      (() => {
+        const f = field("Product name mappings asked per day (CVE product names the model maps to scanned names, checked by rules; 0 turns it off)", aliasDaily);
+        f.append(mapNote);
         return f;
       })(),
       adv,
@@ -810,7 +843,7 @@ const sections = {
       if (s.status === "approved") {
         kids.push(
           el("p", "note", s.approved_by === "automatic" ? `Approved automatically at ${when(s.approved_at)} because updates are set to Automatic.` : `Approved by ${s.approved_by} at ${when(s.approved_at)}.`, { style: "margin-top:10px" }),
-          button("Cancel approval", async () => { draw(await api("POST", "updates/cancel")); toast("Approval cancelled"); }, "btn ghost"),
+          button("Cancel approval", async () => { draw(await api("POST", "updates/cancel")); toast("Approval canceled"); }, "btn ghost"),
         );
       } else if (["available", "dismissed"].includes(s.status)) {
         // Not enough disk for this update (measured by the host): say so in plain words and keep the button off, with the reason on it
@@ -1124,7 +1157,7 @@ const sections = {
       wrap.append(
         card(
           "Tailscale",
-          el("p", "note", "Connect a tailnet to a project and its devices become targets automatically, are scanned like any other host and are checked for Tailscale-specific problems (outdated clients with known security fixes, key expiry, stale devices, broad subnet routes, an allow-all policy, broad SSH rules). Connecting is what authorises scanning the addresses of the devices it imports (100.64.0.0/10 and fd7a:115c:a1e0::/48), and nothing else in those ranges."),
+          el("p", "note", "Connect a tailnet to a project and its devices become targets automatically, are scanned like any other host and are checked for Tailscale-specific problems (outdated clients with known security fixes, key expiry, stale devices, broad subnet routes, an allow-all policy, broad SSH rules). Connecting is what authorizes scanning the addresses of the devices it imports (100.64.0.0/10 and fd7a:115c:a1e0::/48), and nothing else in those ranges."),
           el("p", "note", "Scanning needs this server's own Tailscale node (the compose `tailscale` profile, see docs/TAILSCALE.md) or a Docker host that is already on the tailnet. Without a route, devices are still listed and checked from API data, but never scanned."),
         ),
         el("div", "", null, { style: "height:16px" }),
@@ -1519,7 +1552,7 @@ const sections = {
       } catch (_) {
         /* empty */
       }
-      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      if (!res.ok) throw Object.assign(new Error(apiErrorText(data, res.status)), { status: res.status, data });
       return data;
     };
     const s = await v1("GET");
@@ -1566,8 +1599,8 @@ const sections = {
         field("Address", inputs.company_address),
         field("Contact email", inputs.company_email),
         field("Website", inputs.company_website),
-        field("Accent colour", inputs.primary_color),
-        field("Heading colour", inputs.secondary_color),
+        field("Accent color", inputs.primary_color),
+        field("Heading color", inputs.secondary_color),
         exec.wrap,
         field(
           "Executive summary text",
@@ -1653,7 +1686,7 @@ view.append(tabs, panel);
 // Essentials are the few things most installs ever touch; everything else is under Advanced, collapsed. OpenVAS is not in Settings: its one
 // place is Administration > OpenVAS, which an organization admin can open too (the panel is the same).
 const essentials = ["ai", "email", "alerts", "reports", "updates", "sentinels"];
-const advanced = ["keys", "tailscale", "scan_policy", "ip_allowlist", "proxy", "resources", "reset"];
+const advanced = ["keys", "cve_now", "tailscale", "scan_policy", "ip_allowlist", "proxy", "resources", "reset"];
 const labels = {
   ai: "AI model",
   email: "Email",
@@ -1662,6 +1695,7 @@ const labels = {
   updates: "Updates",
   sentinels: "Sentinels",
   keys: "API keys",
+  cve_now: "cve.now",
   tailscale: "Tailscale",
   scan_policy: "Scan policy",
   ip_allowlist: "IP allowlist",
@@ -1672,6 +1706,54 @@ const labels = {
 // Alerts: where this server sends notices (chat webhooks). Outgoing mail has its own tab, Email, where every message that names it points.
 sections.alerts = async (m) => {
   await sections.notifications(m);
+};
+
+// cve.now (docs/CONFIGURATION.md): an optional free key. Without one the change sync reaches back 3 days; with one, 90 days, and the list
+// pages read past their first 400 results. The key is write-only: the page says whether one is in force and where it comes from.
+sections.cve_now = async (m) => {
+  const s = await api("GET", "cve-now");
+  const input = secret(s.key_set, "API key");
+  const again = async () => {
+    m.textContent = "";
+    await sections.cve_now(m);
+  };
+  const save = button("Save key", async () => {
+    await api("PUT", "cve-now", { api_key: input.value });
+    toast("cve.now key saved");
+    await again();
+  });
+  const clear = button(
+    "Remove the saved key",
+    async () => {
+      await api("PUT", "cve-now", { clear: true });
+      toast("The saved cve.now key was removed");
+      await again();
+    },
+    "btn ghost",
+  );
+  const link = Object.assign(
+    el("a", "", "Create a free key at cve.now", {
+      href: "https://cve.now/settings",
+      target: "_blank",
+      rel: "noopener",
+    }),
+  );
+  m.append(
+    card(
+      "cve.now API key",
+      el("p", "note", s.status),
+      el(
+        "p",
+        "note",
+        "A free key is optional. With one, the change sync reaches back 90 days instead of 3, the list pages read past their first 400 results, and the request limits are higher. It is free for personal, research, non-commercial and internal security use, with credit to cve.now. A product or service you sell that uses cve.now needs a paid plan from cve.now first.",
+      ),
+      field("API key", input, "Paste the key once. It is stored encrypted, is never shown again, and is sent only to cve.now."),
+      link,
+      el("div", "", null, { style: "margin-top:12px;display:flex;gap:8px" }),
+      save,
+      clear,
+    ),
+  );
 };
 
 // configMaxxing: the advanced tunables. A group of its own that is collapsed until opened; whether it is open is remembered per viewer.

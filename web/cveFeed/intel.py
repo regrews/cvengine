@@ -10,6 +10,7 @@ and are each one file or a short paged API:
   epss           FIRST EPSS scores for every CVE (daily CSV)                      probability of exploitation in 30 days
   exploit_db     Exploit-DB exploit index (CSV)                                   public exploit code
   metasploit     Metasploit module metadata (JSON)                                weaponized exploit
+  tldrcve        tl;drCVE index (JSON) and, for matched CVEs, one page each       plain-English write-up: verdict, scare, who is affected
 
 How they are reconciled into the three signals the fire / smoke / ice tiers read (cveFeed.threat):
   kev           True when cve.now or any exploited-in-the-wild source lists the CVE
@@ -60,6 +61,9 @@ SOURCES = {
                    "url": "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"},
     "metasploit": {"label": "Metasploit", "kind": "exploit", "every": timedelta(hours=24),
                    "url": "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json"},
+    # plain-English write-ups of the CVEs drawing the most attention (CC BY 4.0, credit tldrcve.com): context for people and a hint for the AI
+    # triage, never a signal (it sets no KEV, exploit or EPSS flag; the scan evidence decides)
+    "tldrcve": {"label": "tl;drCVE", "kind": "writeup", "every": timedelta(hours=24), "url": "https://tldrcve.com/api/cves.json"},
 }
 KEV_SOURCES = tuple(name for name, s in SOURCES.items() if s["kind"] == "kev")
 EXPLOIT_SOURCES = tuple(name for name, s in SOURCES.items() if s["kind"] == "exploit")
@@ -80,6 +84,23 @@ class TransientSourceError(SourceError):
 
 def _clean(value, limit):
     return re.sub(r"[\x00-\x1f\x7f]", " ", str(value or "")).strip()[:limit]
+
+
+def _str_list(value, limit, count):
+    """The non-empty text items of a list (a CVE List affected entry's ``platforms``, ``modules``, ``cpes``): cleaned to ``limit``
+    characters, the first ``count`` distinct ones. Anything else (a string, a number, a dict) is dropped; an empty list returns []."""
+    if not isinstance(value, list):
+        return []
+    out = []
+    for text in value:
+        if not isinstance(text, str):
+            continue
+        cleaned = _clean(text, limit)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+        if len(out) >= count:
+            break
+    return out
 
 
 def _date(value):
@@ -128,8 +149,29 @@ def _body(resp):
     return b"".join(chunks)
 
 
+MIRROR_ETAG = "mirror:"  # the etag stored for a file read from the feed mirror: its sha256, never sent to the original source
+
+
 def fetch_file(name, etag="", modified="", get=None):
-    """``(bytes or None, etag, last_modified)``; None when the server says the file has not changed."""
+    """``(bytes or None, etag, last_modified)``; None when the server says the file has not changed.
+
+    With a feed mirror configured (``cveFeed.feed_mirror``) the file is read from the mirror when its signed manifest carries it and
+    everything checks out; otherwise from the original source, as without a mirror (or not at all with ``CVENGINE_FEED_MIRROR_ONLY``)."""
+    from cveFeed import feed_mirror
+    if feed_mirror.enabled():
+        try:
+            raw, digest = feed_mirror.fetch(name, etag[len(MIRROR_ETAG):] if etag.startswith(MIRROR_ETAG) else "", get=get)
+        except feed_mirror.MirrorError as exc:
+            feed_mirror.note_failure(name, exc)
+            if feed_mirror.only():
+                raise SourceError(f"{SOURCES[name]['label']}: {exc}") from None
+            if not isinstance(exc, feed_mirror.NotCarried):
+                logger.warning("threat intel %s: feed mirror not used (%s); reading the original source", name, exc)
+        else:
+            feed_mirror.note_success()
+            return raw, MIRROR_ETAG + digest, ""
+    if etag.startswith(MIRROR_ETAG):  # the copy we hold came from the mirror: the original source has never seen this etag
+        etag, modified = "", ""
     headers = {"If-None-Match": etag} if etag else {}
     if modified:
         headers["If-Modified-Since"] = modified
@@ -246,7 +288,166 @@ def parse_metasploit(raw):
     return out
 
 
-PARSERS = {"cisa_kev": parse_cisa_kev, "epss": parse_epss, "exploit_db": parse_exploit_db, "metasploit": parse_metasploit}
+# ----------------------------------------------------------------------------- tl;drCVE (https://tldrcve.com)
+# Content CC BY 4.0: every surface that shows it names tl;drCVE with a link to the page and to the license, and says it was shortened (the check
+# commands the pages carry are never stored, shown or sent to a model). The pages are written by people; their verdict is a hint, and the scan
+# evidence decides a finding.
+
+TLDRCVE_SITE = "https://tldrcve.com"
+TLDRCVE_PAGE_URL = TLDRCVE_SITE + "/{slug}.json"
+TLDRCVE_LICENSE = "CC BY 4.0"
+TLDRCVE_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
+TLDRCVE_CREDIT = ("From tl;drCVE (tldrcve.com), licensed CC BY 4.0. Shortened here: the check commands are left out. "
+                  "A write-up is a hint; the scan evidence decides.")
+TLDRCVE_VERDICTS = {"now": "Patch now", "if": "Patch now if", "cycle": "Next cycle", "watch": "Watching"}
+TLDRCVE_PAGES_PER_RUN = 20  # page files one threat-intel run may read (a polite rate: one at a time, TLDRCVE_PAGE_PAUSE apart)
+TLDRCVE_PAGE_PAUSE = 1.0  # seconds between two page requests
+TLDRCVE_PAGE_BYTES = 1024 * 1024  # a page file is a few KB
+_TLDRCVE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,99}$")
+
+
+def _tldrcve_scare(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(value, 1) if 0 <= value <= 4 else None
+
+
+def _tldrcve_no_login(value):
+    return value if isinstance(value, bool) else None  # absent on pages where it does not apply (an incident)
+
+
+def parse_tldrcve(raw):
+    """``{CVE id: brief}`` from the tl;drCVE index (api/cves.json). A page can name several CVEs, and the index lists the newest update first, so
+    a CVE two pages name keeps the newer one. Incident pages that name no CVE are left out."""
+    doc = json.loads(raw)
+    out = {}
+    for page in (doc.get("pages") if isinstance(doc, dict) else None) or []:
+        if not isinstance(page, dict):
+            continue
+        slug = str(page.get("slug") or "")
+        if not _TLDRCVE_SLUG.match(slug):
+            continue
+        verdict = str(page.get("verdict") or "")
+        brief = {"slug": slug, "name": _clean(page.get("name"), 120), "url": f"{TLDRCVE_SITE}/{slug}/",
+                 "kind": "incident" if page.get("kind") == "incident" else "vulnerability",
+                 "verdict": verdict if verdict in TLDRCVE_VERDICTS else "", "scare": _tldrcve_scare(page.get("scare")),
+                 "scare_label": _clean(page.get("scare_label"), 40), "exploit": _clean(page.get("exploit"), 40),
+                 "attacks": _clean(page.get("attacks"), 40), "kev": _date((page.get("kev") or {}).get("added") if isinstance(page.get("kev"), dict) else page.get("kev")), "no_login": _tldrcve_no_login(page.get("no_login")),
+                 "updated": _date(page.get("updated")), "tldr": _clean(page.get("tldr"), 800)}
+        for cve in page.get("cves") or []:
+            cve = str(cve).strip().upper()
+            if CVE_RE.match(cve) and cve not in out:
+                out[cve] = brief
+    return out
+
+
+def parse_tldrcve_page(raw, slug):
+    """The part of one tl;drCVE page a finding shows: its affected conditions (label and text; the ``cmd`` check command is dropped on purpose)
+    and the first fixed version of each product line. Refuses a file that is not the page asked for."""
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or doc.get("slug") != slug:
+        raise SourceError(f"tl;drCVE page {slug} did not answer with that page")
+    affected = []
+    for item in (doc.get("affected") if isinstance(doc.get("affected"), list) else [])[:12]:
+        if isinstance(item, dict) and item.get("label"):
+            affected.append({"label": _clean(item.get("label"), 200), "text": _clean(item.get("text"), 1500)})
+    names = {str(v.get("id")): _clean(v.get("name"), 80) for v in (doc.get("safe_versions") or []) if isinstance(v, dict) and v.get("id")}
+    fixed = []
+    for product, lines in (doc.get("fixed_in") if isinstance(doc.get("fixed_in"), dict) else {}).items():
+        if not isinstance(lines, dict):
+            continue
+        for line, version in lines.items():
+            if isinstance(version, (str, int, float)) and len(fixed) < 40:
+                fixed.append({"product": names.get(str(product)) or _clean(product, 80), "line": _clean(line, 40), "fixed": _clean(version, 60)})
+    return {"updated": _date(doc.get("updated")), "affected": affected, "fixed_in": fixed}
+
+
+def tldrcve_pages(index, get=None, sleep=None, limit=None):
+    """Read the page file of each tl;drCVE page that names a CVE matched in the inventory, when it is new or the index says it changed
+    (``updated``), at most ``limit`` a run, one at a time and ``TLDRCVE_PAGE_PAUSE`` apart; then put each page read so far on its CVEs'
+    briefs in ``index`` (``page``). A page that fails keeps its last copy, and the run stops asking for more until the next one.
+    Returns ``(changed, error)``."""
+    from cveFeed.models import CVEMatch
+    folder = os.path.join(cache_dir(), "tldrcve-pages")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    limit = TLDRCVE_PAGES_PER_RUN if limit is None else limit
+    sleep = time.sleep if sleep is None else sleep
+    briefs = {}
+    for brief in index.values():
+        briefs.setdefault(brief["slug"], brief)
+    matched = set()
+    ids = list(index)
+    for start in range(0, len(ids), 1000):
+        matched.update(CVEMatch.objects.filter(cve_entry__cve_id__in=ids[start:start + 1000])
+                       .values_list("cve_entry__cve_id", flat=True).distinct())
+    wanted = list(dict.fromkeys(index[c]["slug"] for c in index if c in matched))
+    pages = {}
+    for slug in briefs:
+        path = os.path.join(folder, f"{slug}.json")
+        if os.path.exists(path):
+            try:
+                with open(path) as fh:
+                    pages[slug] = json.load(fh)
+            except (OSError, ValueError):
+                pass
+    for name in os.listdir(folder):  # a page the index no longer lists
+        if name.endswith(".json") and name[:-5] not in briefs:
+            os.remove(os.path.join(folder, name))
+    changed, error, asked = False, "", 0
+    for slug in wanted:
+        cached = pages.get(slug)
+        if cached is not None and cached.get("updated") == briefs[slug]["updated"]:
+            continue
+        if asked >= limit:
+            break
+        if asked:
+            sleep(TLDRCVE_PAGE_PAUSE)
+        asked += 1
+        try:
+            resp = _get(TLDRCVE_PAGE_URL.format(slug=slug), {"Accept": "application/json"}, get)
+            if resp.status_code != 200:
+                resp.close()
+                raise SourceError(f"answered HTTP {resp.status_code}")
+            body = _body(resp)
+            if len(body) > TLDRCVE_PAGE_BYTES:
+                raise SourceError("the page is larger than the limit")
+            page = parse_tldrcve_page(body, slug)
+        except Exception as exc:  # noqa: BLE001 - the cached page stays in use; one failure ends this run's page reads
+            error = _clean(f"page {slug}: {type(exc).__name__}: {exc}", 300)
+            logger.warning("threat intel tldrcve: %s", error)
+            break
+        tmp = os.path.join(folder, f"{slug}.json.partial")
+        with open(tmp, "w") as fh:
+            json.dump(page, fh)
+        os.replace(tmp, os.path.join(folder, f"{slug}.json"))
+        changed |= page != cached
+        pages[slug] = page
+    for brief in index.values():
+        if brief["slug"] in pages:
+            brief["page"] = pages[brief["slug"]]
+    return changed, error
+
+
+def tldrcve_view(intel):
+    """What a person sees of a CVE's tl;drCVE write-up (``intel['tldrcve']``), with the credit and links its license asks for, or None."""
+    tl = intel.get("tldrcve") if isinstance(intel, dict) else None
+    if not isinstance(tl, dict) or not tl.get("url"):
+        return None
+    page = tl.get("page") if isinstance(tl.get("page"), dict) else {}
+    return {"name": tl.get("name") or "", "url": tl["url"], "kind": tl.get("kind") or "vulnerability",
+            "verdict": tl.get("verdict") or "", "verdict_label": TLDRCVE_VERDICTS.get(tl.get("verdict") or "", ""),
+            "scare": tl.get("scare"), "scare_label": tl.get("scare_label") or "", "exploit": tl.get("exploit") or "",
+            "attacks": tl.get("attacks") or "", "kev": tl.get("kev") or "", "no_login": tl.get("no_login"),
+            "updated": page.get("updated") or tl.get("updated") or "", "tldr": tl.get("tldr") or "",
+            "affected": [a for a in page.get("affected") or [] if isinstance(a, dict)],
+            "fixed_in": [f for f in page.get("fixed_in") or [] if isinstance(f, dict)], "page_read": bool(page),
+            "source": "tl;drCVE", "site": TLDRCVE_SITE, "license": TLDRCVE_LICENSE, "license_url": TLDRCVE_LICENSE_URL, "credit": TLDRCVE_CREDIT}
+
+
+PARSERS = {"cisa_kev": parse_cisa_kev, "epss": parse_epss, "exploit_db": parse_exploit_db, "metasploit": parse_metasploit,
+           "tldrcve": parse_tldrcve}
 PAGED = {"euvd": parse_euvd, "vulncheck_kev": parse_vulncheck}
 
 
@@ -310,6 +511,9 @@ def intel_for(cve, data):
     exploits = {name: data[name][cve] for name in EXPLOIT_SOURCES if cve in (data.get(name) or {})}
     if exploits:
         out["exploits"] = exploits
+    writeup = (data.get("tldrcve") or {}).get(cve)
+    if writeup:
+        out["tldrcve"] = writeup  # context and a triage hint only: merged_flags never reads it
     return out
 
 
@@ -461,8 +665,11 @@ _LEADING = re.compile(r"^([0-9][0-9A-Za-z._+~:-]*)\s+\S")
 
 def _bound(value):
     """``(version, exact)`` for a range bound, or ``(None, False)`` ("*", "unspecified", "n/a", a product name). "Ver2.20" is
-    2.20; "8.00 Update 5" is 8.00, not exact: the text after the number is a finer release than a version can say."""
+    2.20; "10.3 HF1 (10.3.0.105)" is the build it names; "8.00 Update 5" is 8.00, not exact: the text after the number is a finer release
+    than a version can say."""
+    from cveFeed.correlation import named_build
     value = _PREFIX.sub("", str(value or "").strip())
+    value = named_build(value) or value
     if _VERSIONISH.match(value):
         return value, True
     found = _LEADING.match(value)
@@ -1019,6 +1226,10 @@ def convert_affected(entries, assigner=""):
             package = next((p[1] for p in (parse_cpe(c) for c in entry.get("cpes") or []) if p and p[1] and p[1] != "*"), "")
         if package:
             item["package"] = _clean(package, 200)
+        for field, limit, count in (("platforms", 60, 12), ("modules", 80, 12), ("cpes", 200, 24)):  # where the advisory says the flaw is (cveFeed.platform_precond)
+            values = _str_list(entry.get(field), limit, count)
+            if values:
+                item[field] = values
         oracle = _oracle_line_ranges(entry) if _is_oracle(entry, assigner) else None
         if oracle:
             item["ranges"] = oracle
@@ -1325,8 +1536,12 @@ def entry_from_cve5(doc, intel):
     cvss, vector, severity = _metric([cna, *adps])
     assigner = meta.get("assignerShortName") or ""
     affected = convert_affected(cna.get("affected"), assigner)
+    adp_entries = [a for adp in adps for a in adp.get("affected") or []]
     if not any(item["ranges"] or item.get("builds") for item in affected):  # CISA's ADP enrichment often carries the CPE ranges the CNA left out
-        affected += convert_affected([a for adp in adps for a in adp.get("affected") or []], assigner)
+        affected += convert_affected(adp_entries, assigner)
+    else:  # a wider single range in the ADP widens a narrow CNA range (cveFeed.range_crosscheck, issue 1161)
+        from cveFeed import range_crosscheck
+        affected, _notes = range_crosscheck.cross_check(affected, convert_affected(adp_entries, assigner))
     from cveFeed import range_corrections
     affected, _corrected = range_corrections.apply(meta.get("cveId"), affected)  # a sourced correction of a too-narrow bound
     from cveFeed.models import _feed_time
@@ -1412,7 +1627,7 @@ def repair_ranges(limit=200, get=None, workers=8, scan=1000, now=None):
       * a block with no range of an entry whose record states its releases as the unaffected ranges of a default-affected product (Jenkins)
         takes the ranges the record gives
     An entry that changes is marked for re-correlation and its cached match verdicts are dropped, as a cve.now refresh does."""
-    from cveFeed import range_corrections
+    from cveFeed import range_corrections, range_crosscheck
     from cveFeed.models import CVEEntry, IntelSource, MatchVerdict
     from django.core.cache import cache
     now = now or timezone.now()
@@ -1470,6 +1685,7 @@ def repair_ranges(limit=200, get=None, workers=8, scan=1000, now=None):
                         new, bare = overlay_from_record(new, doc)
                         from_record = from_record or bare
         new, _corrected = range_corrections.apply(row.cve_id, new)  # a sourced correction of a too-narrow bound stays applied
+        new = range_crosscheck.reapply(new, row.affected)  # an NVD widening stays while the feed still states the bound it replaced (issue 1161)
         if new != row.affected:
             sources = list(row.sources or [])
             if from_record and "CVE List V5" not in sources:
@@ -1530,7 +1746,7 @@ def _reread_walk(lane, candidates, reread, limit=200, get=None, workers=4, mater
     past the ``lane`` cursor) are fetched, ``reread(row, doc)`` gives each its new ``affected`` (None: unchanged), and an entry that changes is
     stored with the "CVE List V5" label (what lets a cve.now refresh keep what the record gave, ``keep_published_ranges``), marked for
     re-correlation, and its cached match verdicts are dropped. Returns ``{scanned, updated, failed, failed_ids, done}``."""
-    from cveFeed import range_corrections
+    from cveFeed import range_corrections, range_crosscheck
     from cveFeed.models import BackgroundCursor, CVEEntry, MatchVerdict
     rows = list(candidates[:max(1, limit)])
     out = {"scanned": len(rows), "updated": 0, "failed": 0, "failed_ids": [], "skipped": 0, "skipped_ids": [], "done": not rows}
@@ -1559,6 +1775,7 @@ def _reread_walk(lane, candidates, reread, limit=200, get=None, workers=4, mater
         if new is None:
             continue
         new, _corrected = range_corrections.apply(row.cve_id, new)  # a sourced correction of a too-narrow bound stays applied
+        new = range_crosscheck.reapply(new, row.affected)  # an NVD widening stays while the feed still states the bound it replaced (issue 1161)
         if new != row.affected:
             sources = list(row.sources or [])
             if "CVE List V5" not in sources:
@@ -1767,6 +1984,15 @@ def run(now=None, get=None):
         err = IntelSource.objects.filter(name=name).values_list("last_error", flat=True).first()
         if err:
             errors[name] = err
+    if data.get("tldrcve"):  # the page files of the write-ups that name a matched CVE (the index alone has no affected conditions)
+        try:
+            pages_moved, page_error = tldrcve_pages(data["tldrcve"], get=get)
+        except Exception as exc:  # noqa: BLE001 - the write-ups are context: a failure here must not stop the run
+            pages_moved, page_error = False, _clean(f"pages: {type(exc).__name__}: {exc}", 300)
+            logger.warning("threat intel tldrcve: %s", page_error)
+        any_changed |= pages_moved
+        if page_error:
+            errors["tldrcve"] = "; ".join(e for e in (errors.get("tldrcve"), page_error) if e)
     marker, _ = IntelSource.objects.get_or_create(name="_reconcile")
     since = None if (any_changed or not marker.last_checked) else marker.last_checked - timedelta(minutes=5)
     turned_hot = []

@@ -189,11 +189,11 @@ const sentinelEl = (tag, cls, text, attrs) => new SentinelElement(tag, cls, text
 const sentinelText = (node) => typeof node === 'string' ? node : [node.text, ...node.children.map(sentinelText)].join(' ');
 globalThis.localStorage = {getItem: () => null};
 globalThis.document = {createTextNode: (text) => new SentinelElement('#text', '', text), getElementById: () => null};
-globalThis.__sentinelUi = {el: sentinelEl, badge: (text) => sentinelEl('span', 'badge', text)};
+globalThis.__sentinelUi = {el: sentinelEl, badge: (text) => sentinelEl('span', 'badge', text), hostAnchor: (project, host) => sentinelEl('a', 'host-link', host, {href: `/cve/${project}/hosts/?host=${host}`})};
 const sentinelSource = read('sentinel-live.js');
 const sentinelModule = sentinelSource.replace(/^import .*;\n/gm, '');
 const {task, recent, openvasQueue, utilisationBar} = await import(`data:text/javascript,${encodeURIComponent(
-  `const {el, badge} = globalThis.__sentinelUi;\n${sentinelModule}\nexport {task, recent, openvasQueue, utilisationBar};`,
+  `const {el, badge, hostAnchor} = globalThis.__sentinelUi;\n${sentinelModule}\nexport {task, recent, openvasQueue, utilisationBar};`,
 )}`);
 
 test('current and recent Sentinel tasks prefer the server label for multi-host work', () => {
@@ -334,7 +334,7 @@ test('a card says what is running, what is newest and whether an update was aske
 });
 
 test('a card says which kind waits for memory and what holds it, and a task that is still stopping', () => {
-  const base = {id: 7, name: 'zebra', version: 'abc1234', update: {requested_at: null}, settings: {}};
+  const base = {id: 7, name: 'umbrella', version: 'abc1234', update: {requested_at: null}, settings: {}};
   assert.deepEqual(waitingLines({...base, waiting: []}), []);
   assert.deepEqual(waitingLines(base), []);
   const lines = waitingLines({...base, waiting: [
@@ -342,7 +342,7 @@ test('a card says which kind waits for memory and what holds it, and a task that
     {kind: 'naabu', task: 3534, seconds: 45, stopping: true},
   ]});
   assert.equal(lines.length, 2);
-  assert.equal(sentinelText(lines[0]), 'Waiting for memory, 14 min: screenshots. Needs 400 MB, 140 MB free of 1540 MB; held by naabu on zebra (30 min).');
+  assert.equal(sentinelText(lines[0]), 'Waiting for memory, 14 min: screenshots. Needs 400 MB, 140 MB free of 1540 MB; held by naabu on umbrella (30 min).');
   assert.match(sentinelText(lines[1]), /Task 3534 \(naabu\) was taken back by the server and is still stopping, 45 s later/);
   assert.match(sentinelText(versionBlock({...base, waiting: [{kind: 'web_screenshot', need_mb: 400, free_mb: 0, budget_mb: 1540, seconds: 5, held_by: []}]}, {onChange() {}})), /Waiting for memory, 5 s: screenshots\. Needs 400 MB/);
 });
@@ -374,7 +374,7 @@ test('waiting for memory is amber back-pressure, and red only past what the watc
 });
 
 test('a card lists what the Sentinel watchdog did, and says so when the watchdog itself has stopped', () => {
-  const base = {id: 7, name: 'zebra', version: 'abc1234', update: {requested_at: null}, settings: {}};
+  const base = {id: 7, name: 'umbrella', version: 'abc1234', update: {requested_at: null}, settings: {}};
   assert.deepEqual(watchdogLines(base), []);
   assert.deepEqual(watchdogLines({...base, watchdog: null}), []);
   const at = Math.floor(Date.now() / 1000) - 120;

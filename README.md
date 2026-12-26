@@ -9,20 +9,24 @@
 <p align="center">Assess each host with industry-standard scanners and fix what matters first.</p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="Release 1.5.1" src="https://img.shields.io/badge/release-1.5.1-2ea44f"></a>
+  <a href="CHANGELOG.md"><img alt="Release 1.5.5" src="https://img.shields.io/badge/release-1.5.5-2ea44f"></a>
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
   <img alt="Self-hosted with Docker Compose" src="https://img.shields.io/badge/self--hosted-Docker%20Compose-blue">
 </p>
 
 <p align="center">
-  <img src="docs/images/cvengine-tour-1.5.1.gif" alt="A 54-second tour of cvENGINE on fictional demo companies: the Overview with its Hosts with open findings tile and Live discovery card, the All-projects graph where every project is a constellation (click one for its hottest hosts), one constellation per domain inside a project and a dive in host by host, Shodan-style search typed on the Hosts page, CVE matches landing on the constellations while a scan runs (smoke turning to fire), the Findings list in risk order with the request and response that proved a reproduced CVE, the Secrets page where an exposed key checked live is fire with what it can reach and a Copy button and the list exports as SARIF or JSON, the Internal network page with internal hosts written as name and address, and the Sentinels page with one Sentinel on the internet and two inside the network" width="880">
+  <img src="docs/images/cvengine-tour-1.5.3.gif" alt="A 53-second tour of cvENGINE on fictional demo companies: the Overview with its Hosts with open findings tile and Live discovery card, the All-projects graph where every project is a constellation (click one for its hottest hosts), one constellation per domain inside a project and a dive in host by host, Shodan-style search typed on the Hosts page, CVE matches landing on the constellations while a scan runs (smoke turning to fire), the Findings list in risk order with the request and response that proved a reproduced CVE, the Secrets page where an exposed key checked live is fire with what it can reach and a Copy button and the list exports as SARIF or JSON, the Crypto readiness page with every TLS and SSH service broken today, classical only or post-quantum ready and its CycloneDX CBOM export, and the Sentinels page with one Sentinel on the internet and two inside the network" width="880">
 </p>
 
-<p align="center"><sub>cvENGINE 1.5.1 on demo data.</sub></p>
+<p align="center"><sub>cvENGINE 1.5.3 on demo data.</sub></p>
 
 ---
 
 **cvENGINE watches the CVE feeds around the clock and shows you, with proof, which new CVEs actually reach your hosts.**
+
+### Hosted option
+
+Run it yourself for free with the [installer](#install-in-minutes), or let [cvengine.live](https://cvengine.live/?utm_source=github&utm_medium=readme&utm_campaign=oss) run it for you: the same engine on your own private server, updated for you. **Free for 15 days, no card needed.** After that, plans start at $49 a month.
 
 ### Every new CVE, checked against your hosts
 
@@ -37,7 +41,7 @@
 <details>
 <summary><b>How it works, exactly</b></summary>
 
-- **Feeds.** The [cve.now](https://cve.now) feed is read every 30 minutes. CISA KEV, ENISA EUVD, FIRST EPSS, Exploit-DB, Metasploit and, with a key, VulnCheck KEV are read every hour, so a CVE that becomes exploited turns hot within the hour.
+- **Feeds.** The [cve.now](https://cve.now) feed is read every 30 minutes. CISA KEV, ENISA EUVD, FIRST EPSS, Exploit-DB, Metasploit and, with a key, VulnCheck KEV are read every hour, so a CVE that becomes exploited turns hot within the hour. [tl;drCVE](https://tldrcve.com)'s plain-English write-ups are read daily and shown on the CVEs you match.
 - **Matching.** A CVE becomes a match only when a host runs the same product at a version inside a bounded affected range. A product seen with no version never makes a match.
 - **Checks the AI writes.** For hot CVEs, within a daily budget, the AI reads the advisory and records how to detect it. When no vetted Nuclei template exists it can draft a read-only one, which runs on a host only after the system validated it: syntax and a harmless loopback control on a Sentinel, an offline test against an affected and a fixed response, and a second AI pass. This ships off: an administrator switches on **Validate AI-written checks automatically**.
 - **Proof.** Every five minutes up to 20 matches, fire first, are reproduced on a Sentinel with one of six read-only checks: a vetted Nuclei template, `nmap -sV` on the one port, a version banner request, the credential-less database check, a version and identity probe, or a JavaScript library read. The exact command and result are kept. A check that does not reproduce a finding never lowers it.
@@ -67,6 +71,73 @@ cvENGINE is a self-hosted external attack surface and vulnerability assessment p
 | **You hold the switches** | The AI reviewer, AI-written checks and anything else that costs money stay off until an administrator says yes. Checks that find real exposure (exposed keys checked live, vendor default logins, out-of-band callbacks) are on by default, each with an off switch. API tokens and AI agents may turn a switch off, never on. |
 | **Runs itself** | A [watchdog](docs/WATCHDOG.md) repairs stuck workers, auto-tuning checks every change it makes and undoes what hurt, and you can publish through a [Cloudflare Tunnel](docs/HOSTING-ONLINE.md) with no inbound port. |
 
+### New in 1.5.5
+
+- **A check for the exploited FortiWeb flaw.** The built-in scanner finds CVE-2026-142383 (Fortinet FortiWeb), on CISA KEV since 2026-12-16, and can now carry single reviewed upstream templates between releases.
+- **Newer secret scanning and scan tools.** Kingfisher 2.25.0, bbot 3.1.1, TruffleHog 3.101.0 and others; update the server before the Sentinels.
+
+### New in 1.5.4.2
+
+- **Name a review policy for the AI.** A server, organization or project can tell the AI stages what counts as enough evidence.
+- **The operating system rules a CVE out.** A Windows-only flaw no longer matches a host that cvENGINE is sure runs Linux, and reopens if that changes.
+- **A model names a CVE's precondition once.** The engine then applies it to every host, and closes nothing until a second model agrees.
+- **Narrow version ranges are widened.** The CISA ADP container and NVD widen a range that was too narrow, checked again weekly.
+- **Fewer missed appliances.** MiCollab builds, Barracuda Email Security Gateway and Cisco ASA labels reach their CVEs.
+- **One open row per finding.** A reused scanner finding moves to the new scan instead of leaving a duplicate.
+
+### New in 1.5.4.1
+
+- **A finding keeps one identity across rescans.** Each CVE match has a stable key and says whether it is new, changed, unchanged or resolved since the host's previous scan, so a mark you made stays on the finding ([AGENT-API.md](docs/AGENT-API.md)).
+- **Every host says how sure cvENGINE is that it is yours.** A high, medium or low attribution with the signals behind it, in the host list, the host search and the MCP tools ([ATTRIBUTION.md](docs/ATTRIBUTION.md)).
+- **The known exploited lists are told apart.** CISA KEV, VulnCheck KEV and ENISA EUVD are named separately in the API and the reports ([AGENT-API.md](docs/AGENT-API.md)).
+- **Open-ended version ranges no longer flag a patched host.** A host past the fix the advisory names shows as needs validation, with the reason ([PIPELINE.md](docs/PIPELINE.md)).
+- **A Top 10 to fix panel in SOC mode.** The side panel takes turns between Scanning now and the ten findings to fix first, in the weekly email's order ([FRONTEND.md](docs/FRONTEND.md)).
+- **KEV and critical CVEs on hosts with no version.** A vendor-built product the host shows without a version gets its exploited and critical CVEs as likely rows, never as confirmed ([FIRE-SMOKE-ICE.md](docs/FIRE-SMOKE-ICE.md)).
+- **The AI usage page shows the AI pipeline.** What waits, what was answered and what is stuck, for each AI job kind ([AI-USAGE.md](docs/AI-USAGE.md)).
+
+### New in 1.5.4
+
+- **Servers share the detection records AI already wrote.** A daily fetch of the published check bank fills the CVEs a server has no record for, so a new server starts with thousands of checks already written; every line is validated again on import, and `CVENGINE_CHECK_BANK=0` switches it off ([CHECK-BANK.md](docs/CHECK-BANK.md)).
+- **CVE guidance keeps pace with its daily limit.** AI background work gets a fair share of the queue, and the AI reviewer runs eight jobs side by side ([AI-USAGE.md](docs/AI-USAGE.md)).
+
+### New in 1.5.3.4
+
+- **Every threat card names its CVEs, and every host is a link.** One row per CVE with a plain sentence of what it is and the hosts it is open on; host names and addresses across the app, the weekly email and the PDF report open the host's page ([FRONTEND.md](docs/FRONTEND.md)).
+- **Likely matches are counted and can be closed.** A match whose version cannot be read from outside counts as a Likely CVE on the host page, never as confirmed, and can be marked fixed, false positive or accepted risk.
+- **Scans on large servers no longer slow down when many hosts are checked.** The do-not-scan list is read once per task, not once per host ([PIPELINE.md](docs/PIPELINE.md)).
+
+### New in 1.5.3.3
+
+- **A weekly email that says what needs you.** It opens with one sentence and a short numbered list in the order to act, each item saying what it is, why it matters, what to do first and how sure cvENGINE is; settings are grouped under one fix, and a finding on a vendor's platform is asked about, not counted ([EMAIL.md](docs/EMAIL.md)).
+- **IIS and ASP.NET servers matched to their Windows and .NET flaws.** HTTP.sys CVEs such as IIS2BLEED (CVE-2026-145705) and .NET Framework CVEs such as NemesIIS (CVE-2026-142748) now reach the hosts that answer through IIS or state ASP.NET, with Microsoft 365 names left out ([PIPELINE.md](docs/PIPELINE.md#windows-httpsys-from-the-web-server)).
+- **Each CVE says how cvENGINE checks it**, WordPress sites say when their plugins were not checked (with a reminder to add a WPScan token), and Administration, People shows what each person can see.
+
+### New in 1.5.3.2
+
+- **Post-quantum readiness on the Overview.** One count per state for your internet-facing TLS terminators, with the hosts of each state and why it matters ([CRYPTO-READINESS.md](docs/CRYPTO-READINESS.md#where-it-shows)). The Hygiene, Longest unfixed and Riskiest hosts rows are gone from the Overview; the Hygiene and Hosts pages keep the full lists.
+- **The AI finding review keeps up.** It runs beside a busy job queue, does not review a host's findings again for a new screenshot, and slows down for a rate limited provider instead of stopping ([AI-REVIEWER.md](docs/AI-REVIEWER.md#finding-review-in-detail)).
+
+### New in 1.5.3.1
+
+- **Emergency emails only for an actual emergency.** A dangling DNS record no longer sends one: it stays a proven finding on the Overview and in the weekly email. An emergency email goes out only for a live credential with broad access, a reproduced CVE that is known exploited or has a public exploit, and a database open without a login ([REPORTING.md](docs/REPORTING.md#what-counts-as-an-emergency)).
+
+### New in 1.5.3
+
+- **Crypto readiness.** A new Findings tab says, for every TLS terminator and SSH server, whether its cryptography is broken today, classical only or ready for post-quantum key exchange, measured from the group the server really picks for a browser, and exports a CycloneDX cryptographic bill of materials.
+- **Reports that list only what affects you.** This week's most important vulnerabilities, on the Overview and in the weekly email, names only the KEV additions and critical CVEs your own hosts are exposed to, hosts first.
+- **Notices that tell the truth.** The Overview's notices count only real failures, add up, say plainly what is paused and when it resumes, a server at its host limit says what waits and who can raise it instead of reporting failures, and error messages read as sentences instead of codes.
+- **Emergency emails only for an actual emergency.** A confirmed, non-hygiene, immediate risk; the email names the action and opens on the finding.
+- **Move a project to another organization** from Administration, Projects, in one step with one confirm.
+- **Leaner AI.** A finding is no longer asked about again and again, each stage asks an OpenAI reasoning model for the effort it needs, prompts reuse the provider's cache, and the AI usage page shows spend against your limits.
+- **A signed feed mirror.** One signed copy of the threat intelligence files and the CVE catalog seed for every install you run, or for an install with no internet access.
+- **Deleting a large project or organization** answers at once and finishes in the background without holding up the Sentinels.
+
+### New in 1.5.2
+
+- **tl;drCVE write-ups.** A matched CVE that [tl;drCVE](https://tldrcve.com) covers shows its plain-English verdict, scare level and who is affected, and AI triage reads it as a hint.
+- **Connected sources on your own Sentinels.** A connected source with a credential is read by any of your Sentinels of result contract 14 or later, not only the built-in scanner.
+- **All projects keeps to one organization.** Choosing an organization and then All projects shows only that organization on every page.
+
 ### New in 1.5.1
 
 - **One risk order everywhere.** The weekly email, the PDF report and Situations rank findings the same way, a host ranks by its single worst finding, the Overview's Fix first box opens each one directly, and a CVE cvENGINE reproduced on a host is Fire even when it is not on the KEV list. The email names each host and finding behind its counts, and its totals add up.
@@ -79,11 +150,11 @@ cvENGINE is a self-hosted external attack surface and vulnerability assessment p
 
 - **Internal networks, done right.** An internal Sentinel scans only the ranges you declared, the new **Internal network** page shows those hosts by name (`printer-2 (192.168.1.71)`), and printers are scanned gently: no tool ever sends data to a raw print port.
 - **Never scans itself.** The server's own names and origin addresses are excluded for every project, found by the installer and every update, even behind Cloudflare.
-- **Hardened server.** The containers run Python 3.14.10 as a non-root account, the server uses a least-privilege database role, and `make rotate-secrets` and `make restore-check` cover secrets and backups.
+- **Hardened server.** The containers run Python 3.14.11 as a non-root account, the server uses a least-privilege database role, and `make rotate-secrets` and `make restore-check` cover secrets and backups.
 - **AI spend you can cap.** A monthly or daily dollar budget, and a cheaper bulk model for the high-volume stages.
 - **Safer updates.** The update checks the proxy configuration before it changes anything and puts the previous version back when it fails.
 
-Upgrading from 1.5.0? Press Update, then read [what 1.5.1 turns on](docs/1.5-OPERATOR-NOTES.md#updating-from-150-to-151). Upgrading from 1.4.2? Read the [1.5 operator notes](docs/1.5-OPERATOR-NOTES.md) and [upgrading to 1.5.0](docs/UPGRADE.md#upgrading-to-150) first: back up, check free disk, clear hand edits in the checkout, and update your Sentinels afterwards. Every change is in the [changelog](CHANGELOG.md).
+Upgrading from 1.5.2 or 1.5.1? Press Update; [nothing has to be done by hand](docs/1.5-OPERATOR-NOTES.md#updating-from-152-to-153). Upgrading from 1.5.0? Press Update, then read [what 1.5.1 turns on](docs/1.5-OPERATOR-NOTES.md#updating-from-150-to-151). Upgrading from 1.4.2? Read the [1.5 operator notes](docs/1.5-OPERATOR-NOTES.md) and [upgrading to 1.5.0](docs/UPGRADE.md#upgrading-to-150) first: back up, check free disk, clear hand edits in the checkout, and update your Sentinels afterwards. Every change is in the [changelog](CHANGELOG.md).
 
 ## From domain to verdict
 
@@ -98,7 +169,7 @@ flowchart LR
 1. **Discover.** Point cvENGINE at a domain and it finds the subdomains, addresses and certificates that belong to you, keeps watching certificate transparency, and repeats a deep sweep every week.
 2. **Inventory.** Every host, open port, service, product version, technology, certificate and front page goes into one inventory you can [search like Shodan](docs/SEARCH.md): `port:3389 -host:vpn`, `tech:"apache tomcat" sev:high`. New hosts, opened ports and version changes land on a timeline.
 3. **Assess.** Each host is tested with industry-standard scanners and cvENGINE's own read-only checks, and a CVE is matched to a host only when the product is the same and its version falls inside the affected range.
-4. **Prioritise.** Every CVE is rated [fire, smoke or ice](docs/FIRE-SMOKE-ICE.md) from real exploitation data, each host gets a 0 to 100 score, and AI triage, when you switch it on, sorts findings into confirmed, likely or needs validation. The AI never closes a finding a check proved.
+4. **Prioritize.** Every CVE is rated [fire, smoke or ice](docs/FIRE-SMOKE-ICE.md) from real exploitation data, each host gets a 0 to 100 score, and AI triage, when you switch it on, sorts findings into confirmed, likely or needs validation. The AI never closes a finding a check proved.
 
 Scanning runs where you choose: in the built-in scanner on your server, on [Sentinels](docs/SENTINELS.md) you place elsewhere, or both. The [pipeline](docs/PIPELINE.md) describes every stage.
 
@@ -128,7 +199,7 @@ cvENGINE runs the best open-source security tools. The scanner image pins each t
 | | [sshamble](https://github.com/runZeroInc/sshamble) | SSH handshake and host keys, checked against the [badkeys](https://badkeys.info) blocklist, and the pre-login authentication bypass checks; it never sends a credential of yours |
 | | [node2shell detector](https://github.com/assetnote/node2shell-scanner) | Assetnote's read-only check for CVE-2026-111497 on fingerprinted runtimes |
 | | cvENGINE's own checks | Exposed databases, public and dangling cloud storage (S3, Google Cloud Storage, Azure Blob), web routes and their sign-in state, version probes, and DNS and email hygiene based on [MailFail](https://github.com/ACK-J/MailFail) |
-| **Exploitation intelligence** | [cve.now](https://cve.now), [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), [ENISA EUVD](https://euvd.enisa.europa.eu/), [VulnCheck KEV](https://vulncheck.com), [FIRST EPSS](https://www.first.org/epss/), [Exploit-DB](https://gitlab.com/exploit-database/exploitdb), [Metasploit](https://github.com/rapid7/metasploit-framework), [CVE List V5](https://github.com/CVEProject/cvelistV5), [OSV](https://osv.dev), [Debian security tracker](https://security-tracker.debian.org), [Red Hat Security Data](https://access.redhat.com/security/data) | Which CVEs are exploited today, and which fixes a distribution backported |
+| **Exploitation intelligence** | [cve.now](https://cve.now), [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), [ENISA EUVD](https://euvd.enisa.europa.eu/), [VulnCheck KEV](https://vulncheck.com), [FIRST EPSS](https://www.first.org/epss/), [Exploit-DB](https://gitlab.com/exploit-database/exploitdb), [Metasploit](https://github.com/rapid7/metasploit-framework), [tl;drCVE](https://tldrcve.com) (CC BY 4.0), [CVE List V5](https://github.com/CVEProject/cvelistV5), [OSV](https://osv.dev), [Debian security tracker](https://security-tracker.debian.org), [Red Hat Security Data](https://access.redhat.com/security/data) | Which CVEs are exploited today, and which fixes a distribution backported |
 | **Optional add-ons** | [OpenVAS](https://greenbone.github.io/docs/latest/) (Greenbone Community Edition) | A second network vulnerability scanner on a Sentinel, for your hottest hosts. Off by default ([OpenVAS](docs/OPENVAS.md)) |
 | | [Nessus Professional](https://www.tenable.com/products/nessus) | On-demand scans of chosen hosts through the Nessus web interface API, with the .nessus results imported as findings and CVE evidence, off by default ([Nessus](docs/NESSUS.md)) |
 | | [Tailscale](https://github.com/tailscale/tailscale) | Optional: join a tailnet, import and scan its devices, and check its configuration ([Tailscale](docs/TAILSCALE.md)) |
@@ -153,6 +224,8 @@ The installer adds what is missing, generates every secret, creates the HTTPS ce
 
 A public name with a trusted certificate, a Cloudflare Tunnel, Mac and Windows: see [Deployment](docs/DEPLOYMENT.md) and [Hosting online](docs/HOSTING-ONLINE.md).
 
+Prefer not to run it yourself? See [Hosted option](#hosted-option).
+
 ## Safe by design
 
 - **Bounded checks.** No password lists. Nuclei's default-login and brute-force templates try a product's vendor default logins (an App Admin can turn them off), a found key is checked only with its provider's read-only validator and never in a bug bounty project, and denial-of-service templates are excluded.
@@ -167,7 +240,7 @@ Only scan systems you own or are authorized to test.
 | Doc | What it covers |
 | --- | --- |
 | [Deployment](docs/DEPLOYMENT.md) and [Hosting online](docs/HOSTING-ONLINE.md) | Install, HTTPS, Cloudflare, backups, small hosts |
-| [Updates](docs/UPDATES.md), [Upgrade](docs/UPGRADE.md) and [1.5 operator notes](docs/1.5-OPERATOR-NOTES.md) | Staying current, and what 1.5.0 and 1.5.1 change for an operator ([1.4 notes](docs/1.4-OPERATOR-NOTES.md)) |
+| [Updates](docs/UPDATES.md), [Upgrade](docs/UPGRADE.md) and [1.5 operator notes](docs/1.5-OPERATOR-NOTES.md) | Staying current, and what 1.5.0, 1.5.1, 1.5.2, 1.5.3, 1.5.3.1, 1.5.3.2, 1.5.3.3, 1.5.3.4, 1.5.4, 1.5.4.1, 1.5.4.2 and 1.5.5 change for an operator ([1.4 notes](docs/1.4-OPERATOR-NOTES.md)) |
 | [Sentinels](docs/SENTINELS.md) and [Built-in scanner](docs/BUILTIN-SCANNER.md) | Where every scan runs, scaling out and scanning private networks |
 | [Pipeline](docs/PIPELINE.md) and [Architecture](docs/ARCHITECTURE.md) | How it works, stage by stage |
 | [Search](docs/SEARCH.md), [Situations](docs/SITUATIONS.md) and [Fire, smoke, and ice](docs/FIRE-SMOKE-ICE.md) | Finding what matters, and how CVEs are rated |

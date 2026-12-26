@@ -37,13 +37,14 @@ class Resp:
 
 
 class FakeFeed:
-	"""cve.now as it answers since 2026-11-15: ``/entries`` lists ``items`` with ``next_cursor`` and refuses a page past the newest
-	``depth`` (401 ``depth_limit``); ``/entries?since=`` lists what changed after a time, oldest first, at most 7 days back; each past UTC
-	day has an ``/archive/<day>.md`` page."""
+	"""cve.now as it answers since 2026-12-08: ``/entries`` lists ``items`` with ``next_cursor`` and refuses a page past the newest
+	``depth`` (401 ``depth_limit``); ``/entries?since=`` lists what changed after a time, oldest first, at most ``reach`` back (3 days
+	without a key: an older ``since`` is a 400 ``since_too_old`` with ``max_since``); each past UTC day has an ``/archive/<day>.md`` page.
+	``key_status`` is what a request that sends an Authorization header answers with (``None``: the key is accepted)."""
 	DEPTH = 400
 
-	def __init__(self, now, days, per_day=PER_DAY, depth=DEPTH):
-		self.now, self.headers, self.depth = now, {}, depth
+	def __init__(self, now, days, per_day=PER_DAY, depth=DEPTH, reach=D(days=3)):
+		self.now, self.headers, self.depth, self.reach, self.key_status = now, {}, depth, reach, None
 		step = D(days=days) / (days * per_day)
 		self.entries = []
 		for i in range(days * per_day):
@@ -57,6 +58,8 @@ class FakeFeed:
 
 	def get(self, url, params=None, timeout=None, headers=None):
 		self.requests.append((url, dict(params or {})))
+		if self.key_status and self.headers.get('Authorization'):
+			return Resp({'error': self.key_status, 'code': self.key_status, 'message': 'the key is not accepted'}, 401)
 		path = url.split('/api/v1')[-1] if '/api/v1' in url else url.split('cve.now')[-1]
 		if path.startswith('/entries/'):
 			cid = path.split('/entries/')[1]
@@ -68,8 +71,9 @@ class FakeFeed:
 						 'affected': [], 'exploitation': {'kev': None, 'epssReached': None, 'exploitDb': None}})
 		if path == '/entries' and (params or {}).get('since'):
 			since = datetime.datetime.fromisoformat(params['since'].replace('Z', '+00:00'))
-			if since < self.now - D(days=7):
-				return Resp({'error': 'since_too_old'}, 400)
+			if since < self.now - self.reach:
+				return Resp({'error': 'since_too_old', 'code': 'since_too_old', 'max_since': iso(self.now - self.reach),
+							 'message': 'since is older than the window'}, 400)
 			changed = sorted((e for e in self.entries if e['_pub'] + D(minutes=10) > since), key=lambda e: e['_pub'])
 			start, limit = int(params.get('cursor') or 0), int(params['limit'])
 			page = changed[start:start + limit]
@@ -371,7 +375,8 @@ class RenamedCursorTests(FeedSim):
 
 	def test_the_update_step_never_moves_the_watermark_forward(self):
 		from django.core.management import call_command
-		early = timezone.now() - D(days=40)
+		# A fixed time before the command's recovery point: a time relative to now passed that point on 2026-12-16 and the test then failed.
+		early = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
 		FeedWatermark.objects.create(source=feed_watermark.SOURCE, covered_through=early)
 		with mock.patch('cveFeed.tasks.recover_cve_feed_window.delay'):
 			call_command('recover_feed_gap', apply=True, stdout=open(os.devnull, 'w'))

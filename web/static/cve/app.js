@@ -1,5 +1,6 @@
 // CVEngine project pages: targets, scans, hosts, vulnerabilities, CVE matches (the last two as list plus detail, like hosts).
 // Plain ES module over the REST API (/api/v1). DOM is built with textContent only.
+import { apiErrorText, readableMessage } from "/staticfiles/cve/api-error.js";
 import { areaChart, displayZone, heatmap } from "/staticfiles/cve/charts.js";
 import { renderKeepingState } from "/staticfiles/cve/keep-state.js";
 import { readParam, savedViews, writeParams } from "/staticfiles/cve/views.js";
@@ -11,6 +12,7 @@ import { fold, glance } from "/staticfiles/cve/finding-glance.js";
 import { fmtDateTime, fmtDay, fmtTime, zoneLabel } from "/staticfiles/cve/prefs.js";
 import { isNewSince, newTag, newToggle, sinceLastVisit } from "/staticfiles/cve/seen.js";
 import { featureLine } from "/staticfiles/cve/service-features-logic.js";
+import { tldrcveConditions, tldrcveCredit, tldrcveFixed, tldrcveRows, tldrcveSummary } from "/staticfiles/cve/tldrcve-logic.js";
 import {
   ask,
   button as uiButton,
@@ -35,6 +37,7 @@ import { STORED, canDiscover, defaultChoice, discoverBody, discoverHint, discove
 import { suppliersPage } from "/staticfiles/cve/suppliers.js";
 import { situationsPage } from "/staticfiles/cve/situations.js";
 import { secretsPage } from "/staticfiles/cve/secrets.js";
+import { cryptoPage } from "/staticfiles/cve/crypto.js";
 import { sourcesPage, targetsTabs } from "/staticfiles/cve/sources.js";
 import { targetsTab } from "/staticfiles/cve/sources-logic.js";
 import { scoreList } from "/staticfiles/cve/score-detail.js";
@@ -48,6 +51,8 @@ import * as RT from "/staticfiles/cve/retest-logic.js";
 import { notesList, notesSummary } from "/staticfiles/cve/notes-logic.js";
 import { askClosureNote } from "/staticfiles/cve/closure-note.js";
 import { explainCard, validatePlanCard } from "/staticfiles/cve/match-explain.js";
+import { closeMatches } from "/staticfiles/cve/match-close.js";
+import * as MC from "/staticfiles/cve/match-close-logic.js";
 import { OS_LABEL, confirmBox } from "/staticfiles/cve/confirm-guide.js";
 import { checkStateText } from "/staticfiles/cve/confirm-guide-logic.js";
 import * as LM from "/staticfiles/cve/loadmore-logic.js";
@@ -105,9 +110,9 @@ const printerBadge = (evidence, short = false) => {
 // a CVE listed as exploited in the wild, shown on its row whatever the heat: under the KEV heat policy a KEV match is fire only when its
 // version is proven on the host (otherwise smoke until a check proves it), and KEV must still be visible at a glance
 const kevBadge = (heatCapped) => {
-  const b = badge("KEV", "critical");
+  const b = badge("Known exploited", "critical");
   b.title = heatCapped
-    ? "Listed as exploited in the wild. On the KEV; version not proven on this host, so it shows smoke until a check proves it; it is validated first."
+    ? "Listed as exploited in the wild. Known exploited; version not proven on this host, so it shows smoke until a check proves it; it is validated first."
     : "Listed as exploited in the wild";
   return b;
 };
@@ -206,7 +211,7 @@ async function api(method, path, body) {
     /* empty body */
   }
   if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(apiErrorText(data, res.status));
     err.status = res.status;
     err.data = data;
     throw err;
@@ -215,6 +220,8 @@ async function api(method, path, body) {
 }
 
 function toast(message, isError = false) {
+  // an error never shows a bare code ("updates_managed") or nothing at all: the plain sentence stands in
+  if (isError) message = readableMessage(message instanceof Error ? message.message : message);
   const t = el("div", `toast${isError ? " err" : ""}`, message, {
     role: "status",
   });
@@ -614,6 +621,46 @@ const copyValue = async (text, label) => {
     toast(`Could not copy the ${label}`, true);
   }
 };
+
+// A host's likely CVE matches (open, held because the version or patch level cannot be read from outside): one row per CVE, the id a link to
+// the CVE's page, its own title, how sure, and the same closing statuses as any match (fixed, false positive, accepted risk, with a note).
+function likelyMatchesCard(h, project, readOnly) {
+  const box = el("div", "why likely-matches", null, { id: "likely-matches" });
+  const rows = h.likely_matches || [];
+  box.append(el("h3", "sec", `Likely, patch level not readable from outside (${rows.length})`));
+  box.append(el("p", "note", "Not confirmed and not counted as CVE matches. When you know the host is patched, close them here; a closed match stays closed on the next scan."));
+  rows.forEach((r) => {
+    const line = el("div", "find likely-row");
+    line.append(el("a", "mono", r.cve_id, { href: `/cve/cves/?id=${encodeURIComponent(r.cve_id)}` }));
+    if (r.title) line.append(el("span", "", r.title));
+    if (r.kev) line.append(kevBadge(false));
+    line.append(el("span", "note", r.patch_unknown ? "likely, patch level unknown" : "likely, by version"));
+    if (!readOnly && project && project !== "_all") {
+      const tools = el("span", "tools likely-close");
+      MC.CLOSE_CHOICES.forEach(([status, label]) => {
+        const b = el("button", "btn ghost xs", label, { type: "button", "data-close": status, "aria-label": `${label}: ${r.cve_id} on ${h.host}` });
+        b.onclick = async () => {
+          b.disabled = true;
+          const done = await closeMatches(project, r.match_ids, status, { cveId: r.cve_id, host: h.host });
+          b.disabled = false;
+          if (done) {
+            line.classList.add("closed");
+            tools.hidden = true;
+            line.append(el("span", "note", MC.closedText(r.cve_id, "", status)));
+          }
+        };
+        tools.append(b);
+      });
+      line.append(tools);
+    }
+    box.append(line);
+  });
+  return box;
+}
+
+// Every hostname or IP the page prints is a link to that host's page (links.js); only with no project to open it in is it plain text.
+const hostLinkOrText = (project, name, kind = "host") =>
+  !name ? el("span", "", "") : project && project !== "_all" ? (kind === "ip" ? ipAnchor(project, name) : hostAnchor(project, name)) : el("span", "mono", name);
 
 const tile = (label, n, { hot = "", onClick = null, href = "" } = {}) => {
   const t = el(href ? "a" : onClick ? "button" : "div", `tile${n ? ` ${hot}` : " dim"}`.trimEnd());
@@ -1049,7 +1096,7 @@ const surfaceCard = (h, openServices) => {
   h.ips.forEach((ip) => {
     const row = el("div", "surface-ip");
     const top = el("div", "surface-top");
-    top.append(el("b", "mono", ip.address), copyButton(ip.address, "address"));
+    top.append(hostLinkOrText(projectOf(h), ip.address, "ip"), copyButton(ip.address, "address"));
     [ip.os, ip.country, ip.is_cdn ? "CDN" : ""].filter(Boolean).forEach((t) => top.append(el("span", "chip", t)));
     row.append(top);
     const chips = el("div", "surface-ports");
@@ -1076,6 +1123,16 @@ const coverageLine = (c) => {
   const noCheck = none.length ? `; no check exists for the service on port${none.length > 1 ? "s" : ""} ${none.slice(0, 6).join(", ")}${none.length > 6 ? ` and ${none.length - 6} more` : ""}` : "";
   return `${c.done} of ${c.applicable} applicable checks done` + (due.length ? `; due: ${shown}` : "") + noCheck;
 };
+// "Attribution" (cveFeed.attribution): how sure cvENGINE is the name is the organization's own, the flags, and the first signals behind it.
+const ATTRIBUTION_FLAGS = { shared_cdn: "shared CDN", third_party_saas: "third-party service", ip_reassigned: "address may have been reassigned",
+  dns_no_longer_resolves: "name no longer resolves" };
+const attributionLine = (a) => {
+  if (!a || !a.confidence) return "";
+  const level = a.confidence.charAt(0).toUpperCase() + a.confidence.slice(1);
+  const flags = (a.flags || []).map((f) => ATTRIBUTION_FLAGS[f] || f);
+  const why = (a.signals || []).slice(0, 3).map((s) => s.detail);
+  return `${level}${flags.length ? ` (${flags.join(", ")})` : ""}${why.length ? `: ${why.join("; ")}` : ""}`;
+};
 const hostOverview = (h) => {
   const http = h.http || {};
   const hosting = h.hosting || {};
@@ -1085,6 +1142,8 @@ const hostOverview = (h) => {
   if (h.scan_blocked) rows.push({ label: "Not scanned", value: h.scan_blocked });
   const coverage = coverageLine(h.check_coverage);
   if (coverage) rows.push({ label: "Checks", value: coverage });
+  const attribution = attributionLine(h.attribution);
+  if (attribution) rows.push({ label: "Attribution", value: attribution });
   if (hosting.provider) {
     const note = [hosting.kind, hosting.shared_ip ? "shared address" : "", hosting.infrastructure].filter(Boolean).join(", ");
     rows.push({ label: "Hosting", value: note ? `${hosting.provider} (${note})` : hosting.provider });
@@ -1224,7 +1283,11 @@ const WP_STATE_LABELS = {
   scanned: "Scanned", detected: "WordPress detected, not scanned yet", candidate: "Signs of WordPress, not confirmed",
   blocked: "Blocked by the edge", failed: "Scan failed", waiting: "Waiting for the next scan", queued: "Queued, the scan runs on it in the background", unavailable: "Scan not available",
   not_wordpress: "Not WordPress", unreachable: "Site did not answer", redirected: "Redirects to another site", not_scannable: "Not scannable by WPScan",
+  needs_token: "Not checked yet",
 };
+// The words cveFeed.wpscan_scan.NO_TOKEN uses for a site whose plugins and themes were not checked because no WPScan token is set
+const WP_NO_TOKEN = "Not checked for WordPress plugin and theme vulnerabilities: no WPScan token yet";
+const WP_TOKEN_HELP = "An administrator can add a WPScan API token in Settings, API keys. This site is then checked by itself, with no new scan needed.";
 // The thorough pass asks the site for every plugin and theme the scanner knows (hours per site) after the quick pass, in the background, on a Sentinel.
 const WP_THOROUGH_LABELS = {
   pending: "Thorough pass queued (takes hours, runs in the background)", running: "Thorough pass running (takes hours)", done: "Thorough pass finished",
@@ -1249,6 +1312,7 @@ const wordpressCard = (h) => {
     if (st.thorough.reason) rows.push({ label: "Thorough pass note", value: st.thorough.reason });
   }
   box.append(kvBox(rows));
+  if (st.state === "needs_token" || st.vulnerability_data === WP_NO_TOKEN) box.append(el("p", "note", WP_TOKEN_HELP));
   const list = (title, items, withLatest) => {
     if (!items.length) return;
     box.append(el("h3", "sec", `${title} (${items.length})`));
@@ -1293,7 +1357,7 @@ const alsoServedCard = (h) => {
     box.append(el("p", "note", "Another site answers on this host's address under its own name, found by asking the address once for each name the project already knows. A distinct application is a host of its own, and what its page states is matched to CVEs like any other technology."));
     items.forEach((a) => {
       const line = el("div", "find tech-line");
-      line.append(el("strong", "", a.name), el("span", "chip", a.address));
+      line.append(hostLinkOrText(projectOf(h), a.name), hostLinkOrText(projectOf(h), a.address, "ip"));
       if (a.status) line.append(el("span", "chip", `HTTP ${a.status}`));
       if (a.title) line.append(el("span", "note", a.title));
       box.append(line);
@@ -1582,6 +1646,7 @@ function renderFinding(d, cfg, row) {
   const out = [];
   let jobFold = null;
   let advisoryFold = null;
+  let tldrFold = null;
   let requestFold = null;
   const project = projectOf(row); // the finding's own project: its host, history and screenshots live there
   // the detail has no cve_id of its own; a match's list row carries its CVE, else its title starts with the id
@@ -1664,7 +1729,7 @@ function renderFinding(d, cfg, row) {
     const exploits = Object.entries(exploitation.public_exploits || {}).map(([source, n]) => `${source} (${n})`);
     const epss = exploitation.epss ? `${(exploitation.epss.score * 100).toFixed(1)}% chance of exploitation in 30 days${exploitation.epss.percentile != null ? ` (${Math.round(exploitation.epss.percentile * 100)}th percentile)` : ""}` : "";
     advisory.append(kvBox([
-      { label: "Exploited in the wild", value: by.length ? `Listed: ${by.join("; ")}` : signal(exploitation.cisa_kev, "Listed in CISA KEV", "Not listed in the current feed") },
+      { label: "Exploited in the wild", value: by.length ? `Listed: ${by.join("; ")}` : signal(exploitation.cisa_kev, "Listed in CISA's catalog", "Not listed in CISA's catalog") },
       { label: "Public exploit", value: exploits.length ? exploits.join(", ") : signal(exploitation.exploit_db, "Reported by feed", "No entry reported by feed") },
       { label: "EPSS", value: epss || signal(exploitation.epss_elevated, "Elevated (reported by feed)", "Not reported by feed") },
     ]));
@@ -1682,6 +1747,38 @@ function renderFinding(d, cfg, row) {
         advisory.append(line);
       });
     }
+  }
+
+  if (d.kind === "match" && d.cve && d.cve.tldrcve) {
+    // tl;drCVE's plain-English write-up (CC BY 4.0): its verdict is a person's reading of the CVE, not of this host, so it sits beside the
+    // advisory with the credit and links the license asks for, and no check command (the server keeps none)
+    const t = d.cve.tldrcve;
+    tldrFold = fold("tl;drCVE write-up", tldrcveSummary(t));
+    const box = tldrFold.body;
+    if (t.tldr) box.append(el("p", "", t.tldr));
+    const rows = tldrcveRows(t);
+    if (rows.length) box.append(kvBox(rows));
+    const conditions = tldrcveConditions(t);
+    if (conditions.length) {
+      box.append(el("h3", "sec", "Affected when all of these are true"));
+      conditions.forEach((c) => {
+        const line = el("div", "find");
+        line.append(el("b", "", c.label));
+        if (c.text) line.append(el("p", "note", c.text));
+        box.append(line);
+      });
+    } else if (!t.page_read) box.append(el("p", "note", "The affected conditions and fixed versions are read from the page on the next threat-intel run."));
+    const fixed = tldrcveFixed(t);
+    if (fixed.length) {
+      box.append(el("h3", "sec", "First fixed versions"));
+      fixed.forEach((f) => box.append(el("div", "find", f)));
+    }
+    const credit = tldrcveCredit(t);
+    const pageLine = el("p", "");
+    pageLine.append(el("a", "", credit.page.label, { href: credit.page.href, target: "_blank", rel: "noopener noreferrer" }));
+    const note = el("p", "note tldrcve-credit", `${credit.text} License: `);
+    note.append(el("a", "", credit.license.label, { href: credit.license.href, target: "_blank", rel: "noopener noreferrer" }));
+    box.append(pageLine, note);
   }
 
   // "Waiting for AI triage." is true only while a model is connected to do it: with none, a finding that has no verdict yet never gets one
@@ -1897,7 +1994,7 @@ function renderFinding(d, cfg, row) {
     ...glance(d, { row, aiBadge: aiBadge(d.ai, { project, kind: d.kind, id: d.id }), note: noAssessment[waitingForNobody(d.ai) ? "not_triaged" : d.ai.status] }),
     ...(explainNode ? [explainNode] : []),
     fix,
-    ...[checkFold, advisoryFold, seenFold, notesFold, aiHasDetail ? aiFold : null, requestFold, jobFold].filter(Boolean).map((x) => x.root),
+    ...[checkFold, advisoryFold, tldrFold, seenFold, notesFold, aiHasDetail ? aiFold : null, requestFold, jobFold].filter(Boolean).map((x) => x.root),
   );
   // an OpenVAS result is output based on the Greenbone Community Feed: its ODbL notice, word for word as the server sends it
   if (d.data_notice) out.push(el("p", "note data-notice", d.data_notice));
@@ -2526,8 +2623,8 @@ function findingPage(mount, cfg) {
           }
           if (e.target.closest("a, summary, details")) return; // a link inside the row goes where it points; a group's host list opens in place
           history.replaceState(null, "", location.pathname + location.search + `#${hashOf(item)}`);
+          revealPane(pane); // before show(): show() empties the pane while the detail loads, and the page height it then has decides nothing
           show(keyOf(item), projectOf(item));
-          revealPane(pane);
         };
         if (bulk) bulk.decorate(row, item, keyOf(item));
         target.append(row);
@@ -3529,7 +3626,7 @@ const pages = {
           frame.append(img);
         } else frame.append(el("span", "shot-none", "No screenshot", h.screenshot_note ? { title: h.screenshot_note } : {}));
         const meta = el("span", "shot-meta");
-        meta.append(el("b", "mono", h.host), el("span", "note", [h.alias, `score ${h.score || 0}`, h.http_status ? `HTTP ${h.http_status}` : "", h.title].filter(Boolean).join(" · ")));
+        meta.append(hostLinkOrText(projectOf(h), h.host), el("span", "note", [h.alias, `score ${h.score || 0}`, h.http_status ? `HTTP ${h.http_status}` : "", h.title].filter(Boolean).join(" · ")));
         card.append(frame, meta);
         card.onclick = () => {
           galleryOn = false;
@@ -4084,6 +4181,8 @@ const pages = {
         tile("Open findings", h.vuln_count ?? (h.vulns || []).filter((v) => v.severity !== "info").length, { hot: "smoke", onClick: () => openTab("findings") }),
         tile("CVE matches", h.cve_matches, { hot: "fire", href: h.cve_matches ? `/cve/${encodeURIComponent(projectOf(h))}/matches/?host=${encodeURIComponent(h.host)}` : "" }),
       );
+      // the matches that stand on a version or patch level unreadable from outside: counted apart, never as confirmed, the same rows the settle panel lists
+      if (h.cve_likely) stats.append(tile("Likely CVEs", h.cve_likely, { onClick: () => openTab("findings") }));
       pane.append(stats);
       OV.main.append(hostReviewCard({ base: baseOf(projectOf(h)), hostId: h.id, isCurrent: () => current === h.id, ago: fullScanAgo }));
       // the commands for the host's owner that settle the most of its open matches, one question per package, exploited first
@@ -4108,6 +4207,8 @@ const pages = {
           if (r.id) line.append(aiBadge({ classification: r.classification, status: r.classification ? "triaged" : "pending" }, { project: projectOf(h), kind: r.finding === "match" ? "match" : "vulnerability", id: r.id }));
           why.append(line);
         });
+      } else if (h.heat === "clean" && h.cve_likely) {
+        why.append(el("p", "note", `No confirmed CVE matches. ${h.cve_likely} likely CVE${h.cve_likely === 1 ? "" : "s"} wait${h.cve_likely === 1 ? "s" : ""} on a patch level that cannot be read from outside: see Settle these matches on the host, or the Findings tab.`));
       } else if (h.heat === "clean") {
         why.append(el("p", "note", "No CVE matches and no open findings are recorded for this host."));
       }
@@ -4187,7 +4288,9 @@ const pages = {
       S.services.append(el("h3", "sec", `Services (${portTotal})`));
       if (!h.ips.length) S.services.append(el("p", "note", "No IP addresses resolved yet."));
       h.ips.forEach((ip) => {
-        S.services.append(el("div", "ip-line", ip.address + (ip.os ? `  ·  ${ip.os}` : "")));
+        const ipLine = el("div", "ip-line");
+        ipLine.append(hostLinkOrText(projectOf(h), ip.address, "ip"), ip.os ? `  ·  ${ip.os}` : "");
+        S.services.append(ipLine);
         const identity = factLine(ip.facts);
         if (identity) S.services.append(el("div", "note", identity));
         const inventory = runzeroLine(ip.runzero);
@@ -4259,6 +4362,7 @@ const pages = {
       // the host's open CVE matches, one collapsed row per product version reading (nginx 1.31.1: 18 CVEs, upgrade to 1.31.9), each opening to its CVEs
       if (h.cve_matches)
         S.findings.append(versionGroupsCard({ base: baseOf(projectOf(h)), project: projectOf(h), host: h.host, names: [h.host, ...(h.aliases || [])], isCurrent: () => current === h.id }));
+      if ((h.likely_matches || []).length) S.findings.append(likelyMatchesCard(h, projectOf(h), ALL));
       findingLines("Open findings", (h.vulns || []).filter((v) => v.severity !== "info"), h.vuln_count);
       findingLines("Informational detections", (h.vulns || []).filter((v) => v.severity === "info"), h.info_count);
       // the validation and remediation work agents hold or wait for on this host
@@ -4294,7 +4398,7 @@ const pages = {
         tabBar.append(b);
       });
       setTabCount("services", portTotal);
-      setTabCount("findings", h.vuln_count ?? findingCount);
+      setTabCount("findings", (h.vuln_count ?? findingCount) + (h.cve_matches || 0) + (h.cve_likely || 0));
       if (h.inventory) setTabCount("inventory", h.inventory.packages);
       pane.append(tabBar, ...Object.values(S));
       openTab(hostTab in S ? hostTab : "overview");
@@ -4399,8 +4503,8 @@ const pages = {
             if (link && !link.classList.contains("self-link")) return;
             if (link) e.preventDefault();
             history.replaceState(null, "", `#${h.id}`);
+            revealPane(pane); // before showHost(), for the same reason as on Findings
             showHost(h);
-            revealPane(pane);
           };
           target.append(row);
         });
@@ -4581,6 +4685,13 @@ const pages = {
       // the list holds OpenVAS results: the Greenbone Community Feed's ODbL notice, once, under the counts
       const notice = (data.results || []).map((r) => r.data_notice).find(Boolean);
       if (notice) header.append(el("br"), el("span", "data-notice", notice));
+      // an alert's link opened after a finding it named closed: say when and why, so an old email does not read as still open
+      for (const c of (alertFilter && data.alert_closed) || []) {
+        const line = el("span", "alert-closed");
+        if (c.host) line.append(hostLinkOrText(projectOf(c) || slug, c.host), ": ");
+        line.append(c.text);
+        header.append(el("br"), line);
+      }
     }
     // a group row: how many hosts (or CVEs, grouped by product), their own statuses, and the members themselves (each opens its own finding here)
     const groupHosts = (f) => {
@@ -5386,5 +5497,8 @@ pages.secrets = (mount) => secretsPage(mount, { slug, all: ALL, canWrite: !ALL, 
 
 // Situations: what needs a person, one host at a time, ranked (static/cve/situations.js)
 pages.situations = (mount) => situationsPage(mount, { slug, all: ALL, listHead, createList, selectableRow, addTargets: addTargetsAction });
+
+// Crypto readiness: broken, classical-only and post-quantum ready TLS and SSH services, with the CSV, JSON and CycloneDX CBOM exports (static/cve/crypto.js)
+pages.crypto = (mount) => cryptoPage(mount, { slug, all: ALL });
 
 pages[kind](root.querySelector("#view"));

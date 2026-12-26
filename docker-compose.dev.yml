@@ -9,7 +9,7 @@ x-logging: &default-logging
 services:
   db:
     restart: always
-    image: "postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+    image: "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
     # Every worker task holds a database connection while it runs (gevent greenlets, no pooling), and the discovery worker alone may run up to 32
     # at once: PostgreSQL's default of 100 connections is too few. An update recreates this container once when this line changes (scripts/update.sh).
     # The memory settings default to what this file always used (work_mem 4MB and no preloaded library are PostgreSQL's own defaults); a bigger host
@@ -48,7 +48,7 @@ services:
     logging: *default-logging
 
   redis:
-    image: "redis:alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483"
+    image: "redis:alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2"
     hostname: redis
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
@@ -71,6 +71,8 @@ services:
   migrate:
     build:  # the same image as web (cvengine/web:latest), built with it
       context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     image: cvengine/web:latest
     entrypoint: /usr/src/app/migrate-entrypoint.sh
     # DEVELOPMENT ONLY: ./web is bind-mounted writable over the image's source (edit and reload), and those files belong to your account, not to the
@@ -111,6 +113,8 @@ services:
       - "host.docker.internal:host-gateway"  # lets "localhost" in Settings > AI model mean this server (see cvengine/ai_providers.py reachable_url)
     build:
       context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     restart: always
     init: true  # tini as PID 1; the entrypoint turns SIGTERM into a warm worker shutdown and exits when a worker dies (see docker-compose.yml)
     stop_grace_period: 60s
@@ -125,7 +129,7 @@ services:
       timeout: 40s
       retries: 3
       start_period: 10m
-    # command: watchmedo auto-restart --recursive --pattern="*.py" --directory="/usr/src/app/cvengine/" -- celery -A cvengine.tasks worker --autoscale=10,0 -l INFO
+    # command: watchmedo auto-restart --recursive --pattern="**/*.py" --directory="/usr/src/app/cvengine/" -- celery -A cvengine.tasks worker --autoscale=10,0 -l INFO
     volumes:
       - ./web:/usr/src/app
       - scan_results:/usr/src/scan_results
@@ -171,7 +175,10 @@ services:
   celery-beat:
     mem_limit: "${BEAT_MEM_LIMIT:-512m}"  # container ceiling; heavy scanner jobs queue inside it (cvengine/resources.py)
     restart: always
-    build: ./web
+    build:
+      context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     entrypoint: /usr/src/app/beat-entrypoint.sh
     # DEVELOPMENT ONLY: ./web is bind-mounted writable over the image's source (edit and reload), and those files belong to your account, not to the
     # image's (uid 10002), so these containers run as root here. Production (docker-compose.yml) runs the image's own source as uid 10002 with no
@@ -221,6 +228,8 @@ services:
       - "host.docker.internal:host-gateway"  # lets "localhost" in Settings > AI model mean this server (see cvengine/ai_providers.py reachable_url)
     build:
       context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     entrypoint: /usr/src/app/entrypoint.sh
     # DEVELOPMENT ONLY: ./web is bind-mounted writable over the image's source (edit and reload), and those files belong to your account, not to the
     # image's (uid 10002), so these containers run as root here. Production (docker-compose.yml) runs the image's own source as uid 10002 with no

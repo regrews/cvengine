@@ -35,7 +35,7 @@ going (check ``version-sources``): once a week per host, again after a day when 
 import logging
 import os
 import re
-import secrets
+import hashlib
 from datetime import timedelta
 
 from django.utils import timezone
@@ -316,6 +316,13 @@ def due(project_id, found, force=False, limit=MAX_PER_SCAN):
     return [n for n in names if ledger._norm(n) not in done and ledger._norm(n) not in retry_later][:limit]
 
 
+def control_token(ident):
+    """The 12 hex digits of a read's control path: the same for the same read on every pass. An asynchronous stage runs again after each wait and
+    finds its task by the hash of what it asked, so a random path would be a new task every pass and the stage would never finish."""
+    from django.conf import settings
+    return hashlib.sha256(f'{settings.SECRET_KEY}:version-control:{ident}'.encode()).hexdigest()[:12]
+
+
 def read_id(host, source, base):
     return f'{host}|vsrc|{source.id}|{base}'[:200]
 
@@ -333,7 +340,7 @@ def _entries(found, names):
             if ident in owner:
                 continue
             out.append((sub, {'id': ident, 'host': name, 'base': base, 'allowed': allowed,
-                              'requests': catalogue.request_specs(source, secrets.token_hex(6))}))
+                              'requests': catalogue.request_specs(source, control_token(ident))}))
             owner[ident] = (name, source, base)
     return out, owner
 
@@ -875,9 +882,47 @@ def _bounded(items):
 
 
 def line_possible(line, items):
-    """Whether a runtime line (``4.8``, ``26``) can be inside one of the CVE's ranges: either end of the line tested, or no bound decides."""
+    """Whether a runtime line (``4.8``, ``26``) can be inside one of the CVE's ranges: either end of the line tested, no bound decides, or a range
+    starts inside the line (a family line such as .NET Framework ``4``, which an X-AspNet-Version of 4.0.30319 states, holds the 4.8 range
+    whole, so neither of its ends is inside it)."""
     low, high = verdict(f'{line}.0', items)[0], verdict(f'{line}.99999', items)[0]
-    return low is not False or high is not False
+    if low is not False or high is not False:
+        return True
+    prefix = f'{line}.'
+    return any(str(rng.get('introduced') or '') == line or str(rng.get('introduced') or '').startswith(prefix)
+               for item in items for rng in (item.get('ranges') or []) if isinstance(rng, dict))
+
+
+# Runtimes Windows services in place: a .NET Framework line (4.x, 3.5) gets its fixes through Windows Update without its line changing, so an
+# outside check reads the line and never the patch level. A candidate on such a line, inferred from what the runtime itself sends (not a weak
+# presence), whose CVE is fixed by a build of that line, stands only on the patch level: ``evidence.patch_level_unknown``, which the heat reads as
+# likely when the CVE is on the KEV or has a public exploit (``threat.match_heat``), never fire or proof (rule: a version-only match is never an
+# emergency).
+PATCH_LEVEL_RUNTIMES = ('dotnet-framework',)
+# The Windows NT version below which a CVE's listed updates do not reach (Microsoft's advisory lists fixed builds for these releases only). For
+# NemesIIS: the rows of the Security Updates table are Windows 10, Windows 11 and Windows Server 2016 to 2025 (NT 10.0); nothing is listed for
+# Windows 8.1, 8, 7, Server 2012, 2012 R2 or 2008 R2. A host whose IIS places it below the line has no update to install.
+NO_UPDATE_BELOW_NT = {'CVE-2026-142748': (10, 0)}
+NO_UPDATE_RELEASE = {'8.5': 'Windows 8.1 or Windows Server 2012 R2', '8.0': 'Windows 8 or Windows Server 2012',
+                     '7.5': 'Windows 7 or Windows Server 2008 R2', '7.0': 'Windows Vista or Windows Server 2008'}
+
+
+def no_update_release(subdomain, cve_id):
+    """The Windows release (``NO_UPDATE_RELEASE``) a host runs below the NT version a CVE's updates reach, read from the IIS version the stored
+    scan data shows (``httpsys.sightings``), or ''. Nothing is sent: the release is what IIS 8.5, 8.0 or 7.x can only run on."""
+    below = NO_UPDATE_BELOW_NT.get(cve_id or '')
+    if not below:
+        return ''
+    from cveFeed import httpsys
+    for sighting in httpsys.sightings(subdomain):
+        version = sighting.get('version') or ''
+        span = httpsys.IIS_RELEASES.get(version) if sighting.get('kind') == 'IIS' else None
+        if not span:
+            continue
+        nt = tuple(int(x) for x in span[0].split('.')[:2])
+        if nt < below:
+            return NO_UPDATE_RELEASE.get(version) or f'Windows NT {nt[0]}.{nt[1]}'
+    return ''
 
 
 def collect_matches(subdomain, cve_by_id, rows, scan_history=None, min_confidence=0.0, fix_lookup=None):
@@ -893,10 +938,17 @@ def collect_matches(subdomain, cve_by_id, rows, scan_history=None, min_confidenc
         return 0
     taken = {r['cve_entry_id'] for r in rows if r.get('subdomain_id') == subdomain.id}
     found = 0
+    vendor = None
     for key, runtime in catalogue.RUNTIMES.items():
         mine = [r for r in readings if r[0] == key]
         if not mine or key not in pool:
             continue
+        if key in PATCH_LEVEL_RUNTIMES:
+            if vendor is None:
+                from cveFeed import hosting
+                vendor = hosting.vendor_front(subdomain)[0]
+            if vendor:
+                continue  # a runtime Windows services in place, on a vendor's own service (Microsoft 365, Azure App Service): the vendor patches it
         exact = [r for r in mine if r[2] == 'exact' and r[1] and not r[3]]
         lines = [r for r in mine if r[1] and (r[3] or r[2] != 'exact')]
         present = any(r[2] in ('exact', 'inferred') for r in mine)
@@ -953,8 +1005,17 @@ def collect_matches(subdomain, cve_by_id, rows, scan_history=None, min_confidenc
                         note += f': affected only if the bundled {runtime.label} was not replaced'
                 elif possible:
                     note = f'the line read, {_text(runtime, possible[0])}, can be inside the affected range'
+                patch_only = bool(key in PATCH_LEVEL_RUNTIMES and possible and any(r[2] == 'inferred' for r in possible))
+                if patch_only:
+                    note = (f'the line read, {_text(runtime, possible[0])}, is serviced in place by Windows Update: only the patch level, which '
+                            'cannot be read from outside, decides')
                 evidence = {**base, 'runtime_unknown': True, 'raw_version': '', **({'runtime_note': note} if note else {}),
-                            **({'unbounded': True} if not bounded else {})}
+                            **({'unbounded': True} if not bounded else {}), **({'patch_level_unknown': True} if patch_only else {})}
+                release = no_update_release(subdomain, getattr(cve, 'cve_id', '')) if patch_only else ''
+                if release and possible:  # the release has no update to install: the note says so instead of asking for the patch level
+                    evidence.update({'no_update_listed': True, 'windows_release': release,
+                                     'runtime_note': (f'the line read, {_text(runtime, possible[0])}, runs on {release}: Microsoft lists no update for '
+                                                      'that release, so no installed update clears it')})
                 row = _row(cve, subdomain, scan_history, runtime.label, '', None, confidence, evidence)
             if row is None or row['confidence'] < min_confidence or row['confidence'] <= 0.0:
                 continue

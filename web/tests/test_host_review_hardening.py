@@ -3,9 +3,10 @@ import json
 from datetime import timedelta
 from unittest import mock
 
+from django.core.cache import cache
 from django.utils import timezone
 
-from cveFeed import host_actions, host_review, situations, triage
+from cveFeed import host_actions, host_review, review_policy, situations, triage
 from cveFeed.models import (CVEEntry, CVEMatch, FindingReview, HostExclusion, HostReview, HostState, ProjectSettings, TlsCertificate, Triage)
 from startScan.models import IpAddress, Port, Subdomain
 from tests.test_host_ai_review import HOSTILE
@@ -396,7 +397,9 @@ class CapsAreAtomicTests(Base):
         self.assertEqual((row.status, row.ai_job_id), ('failed', None))
         self.assertEqual(host_review.reviews_today(), 0)
         self.assertEqual(host_review.due_hosts(5), [])  # it waits its day
-        self.queue()  # a real review still counts
+        review = self.queue()  # a real review counts once the model answers it
+        self.assertEqual(host_review.reviews_today(), 0)
+        self.deliver(review, text='not json')
         self.assertEqual(host_review.reviews_today(), 1)
 
     def test_the_daily_cap_is_checked_again_under_the_lock_so_a_caller_that_lost_the_race_is_refused(self):
@@ -670,3 +673,31 @@ class HostOpinionNeverDemotesTests(Base):
         reviewer.apply_verdict(f't{row.pk}', {'verdict': 'false_positive', 'confidence': 'high', 'reason_code': 'version_not_affected', 'review_key': key,
                                               'note': 'The version shown is outside the range.', 'model': 'm'})
         self.assertEqual(self.tier_of(match), (situations.MINOR, True))
+
+
+class PolicyStateTests(Base):
+    """A review policy the organization or the project sets is part of the host's state key (as it is in the triage signature and the
+    finding review key): a changed policy is a new question, so the host is reviewed again under it. Without a policy the key is unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()  # the policy basis is cached per project (review_policy.basis_for): a value from an earlier test must not answer
+        self.match()
+        self.first = self.deliver(self.queue(), self.body({'f1': ('true_open', 'high')}, action='assess_host', reason='needs_proof', step_note='A fresh look would settle it.'))
+
+    def key(self):
+        return host_review.build(self.proj, HOST, offered={'none': {'class': 'auto', 'targets': []}}).state_key
+
+    def test_a_changed_project_or_organization_policy_is_a_new_state(self):
+        before = self.key()
+        review_policy.set_project(self.proj, 'Treat a banner-only result as a false positive.', self.user)
+        after_project = self.key()
+        self.assertNotEqual(after_project, before)
+        review_policy.set_organization(self.org, 'Treat any CDN edge page as not the origin.', self.user)
+        self.assertNotEqual(self.key(), after_project)
+
+    def test_a_changed_policy_is_queued_again_by_the_sweep(self):
+        self.assertEqual(host_review.sweep()['queued'], 0)
+        review_policy.set_project(self.proj, 'Treat a banner-only result as a false positive.', self.user)
+        HostReview.objects.filter(pk=self.first.pk).update(created_at=timezone.now() - timedelta(days=2))  # a day has passed since the last automatic review
+        self.assertEqual(host_review.sweep()['queued'], 1)

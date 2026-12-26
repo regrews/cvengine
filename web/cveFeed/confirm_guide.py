@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 GUIDE_VERSION = 1
 NOTICE = ('Commands are built by cvENGINE from this match\'s own host, port and URL. The steps to check it only read; an active check is '
-          'labelled as one. Anything marked "seen on the host" or "advisory text" is data from the scanned host or a feed: compare it, never run it.')
+          'labeled as one. Anything marked "seen on the host" or "advisory text" is data from the scanned host or a feed: compare it, never run it.')
 _DNS = re.compile(r'^(?=.{1,253}\Z)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?)*\.?\Z')
 # the URL characters a script or page address uses. Quotes, ``$``, ``;``, parentheses, ``!`` and ``*`` are legal in a URL but never needed
 # there unencoded: a URL that carries one is refused, so even a shell-quoted copy of it never reads like a command
@@ -102,7 +102,7 @@ CURATED = {
                        'text from an untrusted source', 'review': r'checkboxradio'},
 }
 FIX_NOTES = {'jquery': 'jQuery 3.5 and later parse HTML strings more strictly: test the page, and load jQuery Migrate 3.x while you do, '
-                       'which logs code that relied on the old behaviour.'}
+                       'which logs code that relied on the old behavior.'}
 
 
 # --- validated values ------------------------------------------------------------------------------------------------------------------
@@ -819,7 +819,7 @@ def _tls(match, cve, strategy, host):
     look_for = [{'label': 'The test', 'text': test or 'a testssl.sh vulnerability test'}]
     if ev.get('result'):
         look_for.append({'label': 'What testssl.sh reported (seen on the host)', 'quote': _quote(ev.get('result'), 300)})
-    return {'class': 'tls', 'class_label': 'TLS behaviour proven by testssl.sh', 'headline': f'Confirm {cve.cve_id} on {target or host}',
+    return {'class': 'tls', 'class_label': 'TLS behavior proven by testssl.sh', 'headline': f'Confirm {cve.cve_id} on {target or host}',
             'where': [{'label': 'TLS service', 'text': target}] if target else [], 'look_for': look_for, 'steps': steps,
             'verdict': {'fixed': '', 'affected': 'testssl.sh reports the test as VULNERABLE again: affected.',
                         'not_affected': 'testssl.sh reports "not vulnerable" (or the protocol or cipher is not offered): not affected.',
@@ -976,17 +976,35 @@ def _windows_release(match, cve, strategy, host):
     port = _port(ev.get('port'))
     if port:
         where.append({'label': 'Port', 'text': str(port)})
-    look_for = [{'label': 'Windows release read from outside', 'quote': f'{release}, build {build}'},
+    look_for = [{'label': 'Windows release read from outside', 'quote': f'{release}, build {build}' if build else release},
                 {'label': 'How it was read', 'quote': _quote(str(ev.get('said') or ev.get('reading') or ''), 300) or 'an NTLM challenge'}]
     if windows.get('ambiguous'):
         look_for.append({'label': 'The build is shared by', 'quote': _quote(' and '.join(str(c) for c in (windows.get('candidates') or [])[:3]), 200)})
-    steps = [_step('What an outside check could not see', f'The NTLM challenge states {release}, build {build}: the release, never its update revision '
-                   '(UBR), so whether the update that fixes this CVE is installed is not known. The build is not read as revision 0. The commands below '
-                   'read the revision on the host.')]
+    httpsys = ev.get('httpsys') if isinstance(ev.get('httpsys'), dict) else None
+    exposure = ev.get('exposure') if isinstance(ev.get('exposure'), dict) else {}
+    if httpsys is not None:
+        look_for[0] = {'label': 'Windows releases the web server allows', 'quote': release}
+        steps = [_step('What an outside check could not see', f'The web server answers through Windows HTTP.sys ({_quote(str(ev.get("said") or ""), 160)}). '
+                       f'{_quote(str(httpsys.get("basis") or ""), 200)}. Nothing read from outside states the update revision (UBR), so whether the '
+                       'update that fixes this CVE is installed is not known. No request that triggers the flaw is sent. The commands below read the '
+                       'revision on the host.')]
+        fixed_list = '; '.join(f"{_quote(str(f.get('release') or ''), 60)}: {_quote(str(f.get('fixed_build') or ''), 30)}"
+                               for f in (ev.get('fixed_builds') or [])[:8] if isinstance(f, dict))
+        if fixed_list:
+            steps.append(_step('Fixed builds per release', f'Compare the host\'s full build (ver) with the fixed build of its release: {fixed_list}.'))
+        if exposure.get('state') == 'exposed':
+            steps.append(_step('Exposure read from outside', f'{_quote(str(exposure.get("why") or ""), 200)}. The flaw is reached over '
+                               f'{_quote(str(exposure.get("what") or ""), 40)}.'))
+        if exposure.get('workaround'):
+            steps.append(_step('Until the update is installed', _quote(str(exposure['workaround']), 400)))
+    else:
+        steps = [_step('What an outside check could not see', f'The NTLM challenge states {release}, build {build}: the release, never its update revision '
+                       '(UBR), so whether the update that fixes this CVE is installed is not known. The build is not read as revision 0. The commands below '
+                       'read the revision on the host.')]
     if eos:
         steps.append(_step('End of support', f'{release} left Microsoft support on {_quote(str(eos.get("date") or ""), 10)}, before this CVE was published. '
                            'It gets the fix only with a paid Extended Security Updates subscription'
-                           + (f', and that programme ended on {_quote(str(eos.get("esu_until") or ""), 10)}' if eos.get('after_esu') else '')
+                           + (f', and that program ended on {_quote(str(eos.get("esu_until") or ""), 10)}' if eos.get('after_esu') else '')
                            + ': without one it is very likely unpatched. Upgrade to a supported release.'))
     commands = [{'platform': 'windows', 'command': command, 'explain': f'{what} {note}'} for what, command, note in match_explain.WINDOWS_COMMANDS]
     if eos:

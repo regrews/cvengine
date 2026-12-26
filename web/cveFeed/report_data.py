@@ -25,7 +25,7 @@ from datetime import timedelta
 from django.db.models import Count, Max, Min, Q
 from django.utils import timezone
 
-from cveFeed import closure, feed_notice
+from cveFeed import closure, feed_notice, kev_lists
 from targetApp.alias_note import ALIAS_MAX, NOTE_MAX
 
 HEAT_NAMES = {3: 'fire', 2: 'smoke', 1: 'ice'}
@@ -75,7 +75,7 @@ BASIS_TEXT = {
 
 
 def cve_base(cvss, kev):
-    """The severity a CVE carries on its own, before what cvENGINE knows about the host: Critical when it is on CISA's KEV list or rated
+    """The severity a CVE carries on its own, before what cvENGINE knows about the host: Critical when a known exploited list has it or it is rated
     CVSS 9.0 or higher, High from 7.0, Medium from 4.0, Low below; Medium when the advisory has no CVSS score."""
     if kev or (cvss is not None and cvss >= 9.0):
         return 'critical'
@@ -389,7 +389,7 @@ def _match_entry(m, heat):
     cve, t = m.cve_entry, svc._triage_of(m)
     text = verdict_text(t.verdict if t else None, t)  # the model's words only in the project the answer was reached in (task 256)
     basis, confirmed = match_basis(m)
-    flags = [text for on, text in ((cve.kev, 'listed as exploited (CISA KEV)'), (cve.exploit_db, 'public exploit'),
+    flags = [text for on, text in ((cve.kev, kev_lists.phrase(cve.intel)), (cve.exploit_db, 'public exploit'),
                                    (cve.epss_reached, 'high exploitation probability (EPSS)')) if on]
     product = ' '.join(x for x in (m.matched_product, m.matched_version) if x)
     fixed = svc._fixed_versions(cve, m.matched_product)
@@ -504,6 +504,8 @@ def _hygiene_title(check, titles, hosts=()):
     if len(stripped) == 1 and next(iter(stripped)):
         return next(iter(stripped))
     words = check.replace('_', ' ').strip()
+    # the TLS audit's checks are named tlsa_*: say TLS, never the code prefix (it read as "Tlsa", and TLSA is a DNS record type, not this)
+    words = re.sub(r'^tlsa\b', 'TLS', words)
     return clean(f'Configuration check {words}' if words else 'Configuration finding', 120)
 
 
@@ -523,7 +525,7 @@ ISSUE_TITLES = {
     'dkim_short_key': 'DKIM key of 1024 bits or less',
     'arc_short_key': 'ARC key of 1024 bits or less',
     'spf_too_many_lookups': 'SPF record needs too many DNS lookups',
-    'dmarc_report_unauthorized': 'DMARC reports go to a domain that has not authorised them',
+    'dmarc_report_unauthorized': 'DMARC reports go to a domain that has not authorized them',
     'portflood_many_ports': 'Host answers on an unusually large number of ports',
     'src_sourcemap_public': 'Source map served with the original sources',
     'bkt_takeover': 'Dangling storage reference: the bucket it points at does not exist',
@@ -631,7 +633,7 @@ def _instance(kind, obj, everywhere):
     from cveFeed import match_policy
     heat = HEAT_NAMES.get(obj.heat_rank, '')
     host = clean(_host_of(kind, obj), 200)
-    detail, cvss, kev, exploit, cve_ids = '', None, False, False, []
+    detail, cvss, kev, exploit, cve_ids, kev_phrase = '', None, False, False, [], ''
     if kind == 'cve':
         cve = obj.cve_entry
         _, confirmed = match_basis(obj)
@@ -648,6 +650,7 @@ def _instance(kind, obj, everywhere):
         title = clean(f'{cve.cve_id} in {product}' if product else cve.cve_id, 200)
         cvss, kev, cve_ids = cve.cvss, bool(cve.kev), [clean(cve.cve_id, 40)]
         exploit = bool(cve.exploit_db)
+        kev_phrase = kev_lists.phrase(cve.intel, bool(cve.kev))  # the list that lists it, never CISA for another list
         first = svc._seen(obj, 'first_seen', obj.created_at)
         product_key = clean((obj.matched_product or '').strip(), 80)
     elif kind == 'scanner':
@@ -662,6 +665,7 @@ def _instance(kind, obj, everywhere):
         detail = clean(obj.http_url, 160)
         cvss = obj.cvss_score
         kev = bool(getattr(obj, 'kev_listed', False))
+        kev_phrase = 'known to be exploited in the wild' if kev else ''  # a scanner finding's CVE is not read here: no list is named
         first = svc._seen(obj, 'first_seen', obj.discovered_date)
         product_key = ''
         cve_ids = sorted({clean(c.name, 40).upper() for c in obj.cve_ids.all() if c.name})
@@ -680,7 +684,7 @@ def _instance(kind, obj, everywhere):
         cve_ids = sorted({clean(c, 40).upper() for c in (ev.get('cve') or []) if isinstance(c, str)}) if isinstance(ev.get('cve'), list) else []
     row = {'kind': kind, 'key': key, 'title': title, 'host': host, 'host_alias': '', 'level': level, 'base': base, 'heat': heat, 'basis': basis,
            'confirmed': confirmed, 'detail': detail, 'cvss': cvss, 'kev': kev, 'exploit': exploit, 'cves': cve_ids, 'product_key': product_key,
-           'open': _is_open(kind, obj), 'first_seen': _date(first), 'tracking': _tracking(obj), '_obj': obj,
+           'kev_phrase': kev_phrase, 'open': _is_open(kind, obj), 'first_seen': _date(first), 'tracking': _tracking(obj), '_obj': obj,
            # the risk the email and the Situations page give it (``_risk_tiers``), and what breaks ties there: heat, then the raw severity
            'tier': 0, 'urgency': 0, 'heat_n': obj.heat_rank or 0, 'sev': getattr(obj, 'sev', None) or 0,
            # a scanner or configuration finding about exactly one CVE joins that CVE's issue when there is one (``_issues``)
@@ -774,6 +778,32 @@ def risk_key(issue):
     return (*risk_order_key(issue.get('urgency', issue['tier']), issue['heat_n'], issue['sev'], issue['host_count'], issue['title']), BASIS.index(issue['basis']), -(issue['cvss'] or 0))
 
 
+def _theirs(m):
+    """Whether one member of an issue is on a name the company may not own (``situations.owner_unknown``): a vendor's shared platform, or a bucket whose
+    owner the bucket check only guessed."""
+    from cveFeed import situations
+    obj = m.get('_obj')
+    ev = getattr(obj, 'evidence', None)
+    guess = isinstance(ev, dict) and str(getattr(obj, 'check_name', '') or '').startswith('bkt_') and ev.get('tier') == 'guess'
+    return situations.owner_unknown(m.get('host') or '', guess)
+
+
+def _settle_risk(issue):
+    """The Priority word of an issue and the tier and urgency it sorts by, by the rule the brief and the Overview count by (``situations.finding_class``):
+    a proven configuration weakness (a weak cipher, renegotiation) is Hygiene, not Proven, and an issue found only on a vendor's shared platform or on a
+    bucket whose owner was only guessed is Check owner, ranked with the exposures, never Proven or Likely. The email's top findings apply the same rule
+    (``report_digest._top_findings``), so both lists keep one order."""
+    from cveFeed import situations
+    tier = issue['tier']
+    if tier in (situations.PROVEN, situations.LIKELY, situations.HYGIENE) and issue['members'] and all(_theirs(m) for m in issue['members']):
+        issue['tier'], issue['urgency'], issue['risk'] = situations.EXPOSURE, min(issue['urgency'], situations.U_EXPOSURE), 'Check owner'
+        return
+    if tier == situations.PROVEN and issue.get('urgency', situations.U_PROVEN) != situations.U_PROVEN:
+        issue['tier'], issue['risk'] = situations.HYGIENE, RISK_LABELS[situations.HYGIENE]
+        return
+    issue['risk'] = RISK_LABELS.get(tier, RISK_LABELS[0])
+
+
 def _issues(rows):
     """The open instance rows grouped into issues, in risk order (``risk_key``). Each issue is a dict with its members (strongest first: the issue's
     own kind, then severity, then basis). A scanner or configuration finding about one CVE joins that CVE's issue when the CVE is open here (the
@@ -807,10 +837,10 @@ def _issues(rows):
         cvss = max((m['cvss'] for m in members if m['cvss'] is not None), default=None)
         issues.append({'kind': kind, 'key': key, 'title': title, 'level': level, 'level_label': LEVEL_LABELS[level],
                        'basis': basis, 'basis_note': basis_note, 'host_count': len(hosts), 'instances': len(members),
-                       'cvss': cvss, 'kev': any(m['kev'] for m in members), 'members': members,
+                       'kev_list': next((m['kev_phrase'] for m in members if m['kev']), ''), 'cvss': cvss, 'kev': any(m['kev'] for m in members), 'members': members,
                        'tier': max(m['tier'] for m in members), 'urgency': max(m.get('urgency', 0) for m in members), 'heat_n': max(m['heat_n'] for m in members), 'sev': max(m['sev'] for m in members),
                        'confirmed_hosts': sorted({m['host'] for m in members if m['confirmed']}, key=str.lower)})
-        issues[-1]['risk'] = RISK_LABELS.get(issues[-1]['tier'], RISK_LABELS[0])
+        _settle_risk(issues[-1])
     issues.sort(key=risk_key)
     return issues
 
@@ -839,7 +869,7 @@ def _cve_impact(cve, product, confirmed):
     if cve.cvss is not None:
         parts.append(f'The advisory rates it CVSS {cve.cvss:.1f}.')
     if cve.kev:
-        parts.append('CISA lists it as exploited in the wild, so working attacks exist.')
+        parts.append(f'It is {kev_lists.phrase(cve.intel)}, so working attacks exist.')
     elif cve.exploit_db:
         parts.append('A public exploit is available.')
     else:
@@ -860,14 +890,14 @@ def _rating_reason(issue):
     level, base = LEVEL_LABELS[issue['level']], LEVEL_LABELS[top['base']]
     if issue['kind'] == 'cve':
         cvss = f'CVSS {top["cvss"]:.1f}' if top['cvss'] is not None else 'no CVSS score'
-        exploited = ('listed by CISA as exploited in the wild' if top['kev'] else 'a public exploit exists' if top['exploit']
+        exploited = (top.get('kev_phrase') or 'known to be exploited in the wild' if top['kev'] else 'a public exploit exists' if top['exploit']
                      else 'not known to be exploited and no public exploit is recorded')
         proof = {'Confirmed': f'a check reproduced it on {_plural(len({_host_key(m) for m in issue["members"] if m["confirmed"]}), "host")}',
                  'Likely': 'the version is proven on the host but the flaw was not reproduced',
                  'Version match': 'it rests on the detected version only'}.get(issue['basis'], '')
         by_score = LEVEL_LABELS[cve_base(top['cvss'], False)] if top['cvss'] is not None else ''
         if top['kev'] and by_score and by_score != base:  # the KEV listing, not the score, makes it Critical: say so instead of "CVSS 5.7 (Critical)"
-            text = f'{cvss} ({by_score} by score, {base} because CISA lists it as exploited in the wild); {proof}.'
+            text = f'{cvss} ({by_score} by score, {base} because it is {top.get("kev_phrase") or "known to be exploited in the wild"}); {proof}.'
         else:
             text = f'{cvss} ({base} on its own); {exploited}; {proof}.'
         if level != base:
@@ -1113,7 +1143,7 @@ def _executive(issues, summary, scope, method, host):
     if issues and not any(i['basis'] == 'Confirmed' for i in issues):
         positives.append('No issue was reproduced by an active check; the issues rest on version information, scanner detections and configuration checks.')
     if not any(i['kind'] == 'cve' and i['kev'] for i in issues):
-        positives.append('No CVE listed in CISA\'s Known Exploited Vulnerabilities catalog was matched to these hosts.')
+        positives.append('No CVE known to be exploited in the wild was matched to these hosts.')
     if hygiene_ran and not open_checks & {'tls_expired', 'cert_expired'}:
         positives.append('No expired TLS certificates were found.')
     if hygiene_ran and not any(c.startswith('cleartext_') for c in open_checks):
@@ -1367,17 +1397,17 @@ REPORT_TITLES = {'findings': 'External Attack Surface Assessment', 'host': 'Host
 
 
 def _needs_now(project, everywhere, org, now):
-    """The status sentence of the Overview and the weekly email ("1 host has a confirmed vulnerability, ...") with the hosts behind each of its counts
-    (``cveFeed.needs_now``), for the findings report of a project or an organization: the same ranking, the same rule and the same words as the email."""
-    from cveFeed import mailer, needs_now, overview, situations
+    """The brief of the weekly email (``cveFeed.report_brief``) for the findings report of a project or an organization: the same ranking, the same rule,
+    the same items and the same words as the email, so the PDF and the email carry the same counts."""
+    from cveFeed import mailer, report_brief, situations
     ids = sorted(project.ids) if everywhere else [project.pk]
-    ranking, inventory = situations.ranked(ids)
-    status = overview.status_block(inventory, overview.host_counts(ranking), situations.last_scan(ids) if inventory else None, now)
-    return {'headline': clean(status['headline'], 400), 'sub': clean(status['sub'], 400),
-            **needs_now.build(ids, mailer.base_url(), ranking, org_slug=org.slug if everywhere and org is not None else None)}
+    ranking, _inventory = situations.ranked(ids)
+    brief = report_brief.build(ids, mailer.base_url(), ranking, org_slug=org.slug if everywhere and org is not None else None, as_of=timezone.localtime(now))
+    head, sub = report_brief.headline(brief, 'week')
+    return {'headline': clean(head.replace(' this week', ' now'), 400), 'sub': clean(sub, 400), **brief}
 
 
-def collect(project, host=None, include_closed=False, now=None, kind='findings', org=None, whole=True):
+def collect(project, host=None, include_closed=False, now=None, kind='findings', org=None, whole=True, whats_new=None):
     """Everything one report prints, for the whole project or for one host (``host``: its exact name). Raises LookupError for a host the
     project's current inventory does not hold.
 
@@ -1472,14 +1502,14 @@ def collect(project, host=None, include_closed=False, now=None, kind='findings',
             issue['tracking'] = [m for m in issue['members'] if m['tracking']['assignee'] or m['tracking']['note']][:TRACKING_ROWS]
     findings = [_public(r) for r in rows]
     closed = [_public(r) for r in closed]
-    return {
+    data = {
         'kind': kind, 'scope_kind': 'org' if everywhere else 'project', 'scope_projects': scope_projects,
         'title': title, 'subject': label, 'client': client, 'header': clean(host, 200) if host else client,
         'project': project_line, 'organization': organization, 'host': clean(host or '', 200),
         'host_alias': hosts[0]['alias'] if host and hosts else '', 'host_label': hosts[0].get('host_label', '') if host and hosts else '', 'host_note': hosts[0].get('note', '') if host and hosts else '',
         'generated': _stamp(now), 'generated_date': _date(now), 'report_date': _long_date(now),
         'include_closed': False if hosts_report else include_closed, 'branding': _branding(),
-        'scope': scope, 'summary': summary, 'executive': executive, 'needs_now': needs,
+        'scope': scope, 'summary': summary, 'executive': executive, 'needs_now': needs, 'whats_new': whats_new or [],
         'hosts_summary': _hosts_overview(raw, hosts, _new_hosts(project, now)) if hosts_report else None,
         'hosts': hosts, 'findings': findings, 'issues': issues, 'major': major[:SUMMARY_ROWS], 'major_more': max(0, len(major) - SUMMARY_ROWS),
         'detailed': detailed, 'minor': minor[:caps['minor']], 'minor_more': max(0, len(minor) - caps['minor']), 'minor_total': len(minor),
@@ -1495,3 +1525,30 @@ def collect(project, host=None, include_closed=False, now=None, kind='findings',
         # the Greenbone Community Feed's ODbL notice when any finding in the report came from OpenVAS (cveFeed.feed_notice)
         'data_notices': feed_notice.notices_for(sources),
     }
+    from cveFeed import mailer
+    link_hosts(data, _slug_of(project, everywhere), mailer.base_url())
+    return data
+
+
+def _slug_of(project, everywhere):
+    """``slug_of(project name)``: the slug a host row's project opens under; one project's report has one."""
+    if not everywhere:
+        return lambda _name: project.slug
+    from dashboard.models import Project
+    slugs = dict(Project.objects.filter(pk__in=list(getattr(project, 'ids', None) or [])).values_list('name', 'slug'))
+    return lambda name: slugs.get(name or '', '')
+
+
+def host_page(base, slug, name):
+    """The address of a host's page in cvENGINE (static/cve/links.js ``hostHref``), for a link in a report or an email."""
+    from urllib.parse import quote
+    return f"{base}/cve/{quote(slug, safe='')}/hosts/?host={quote(name, safe='')}" if slug and name else ''
+
+
+def link_hosts(data, slug_of, base):
+    """Give every host a report names an ``href`` to its page in cvENGINE: the host table, each written up issue's hosts, the closed findings and the
+    report's own host. A row whose project has no slug here keeps an empty ``href`` and is printed as text."""
+    issues = data.get('detailed') or []
+    for row in [*(data.get('hosts') or []), *(data.get('closed') or []), *[h for i in issues for h in [*(i.get('hosts') or []), *(i.get('tracking') or [])]]]:
+        row['href'] = host_page(base, slug_of(row.get('project')), row.get('host') or '')
+    data['host_href'] = host_page(base, slug_of(None), data.get('host') or '') if data.get('host') else ''

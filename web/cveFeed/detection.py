@@ -437,7 +437,7 @@ def validate_strategy(obj):
         if isinstance(obj.get(key), list):
             obj[key] = [{k: v for k, v in c.items() if k not in ('how', 'commands')} if isinstance(c, dict) else c for c in obj[key]]
     allowed = {'summary', 'remote_checks', 'local_checks', 'prerequisites', 'false_positive_notes', 'remediation', 'safety',
-               *GUIDANCE_TEXT, *GUIDANCE_LISTS, 'scope', 'components', 'requires_features'}
+               *GUIDANCE_TEXT, *GUIDANCE_LISTS, 'scope', 'components', 'requires_features', 'precond'}
     for key in set(obj) - allowed:
         problems.append(f'unknown key {str(key)[:40]!r} dropped')
     if obj.get('safety', 'read_only') != 'read_only':
@@ -469,7 +469,12 @@ def validate_strategy(obj):
     features = _requires_features(obj.get('requires_features'), problems)
     if features:
         out['requires_features'] = features
-    written = out['identify'] or out['scope'] or any(out[key] for key in GUIDANCE_LISTS)
+    if obj.get('precond') is not None:  # a model's precondition rule, shape-checked here (cveFeed.precond_author); a model's answer never sets it (merge_strategies)
+        from cveFeed import precond_author
+        block = precond_author.clean_block(obj.get('precond'), problems)
+        if block is not None:
+            out['precond'] = block
+    written = out['identify'] or out['scope'] or any(out[key] for key in GUIDANCE_LISTS) or out.get('precond')
     if not out['remote_checks'] and not out['local_checks'] and not written:
         return None, problems + ['no usable check or guidance']
     return out, problems
@@ -494,9 +499,11 @@ def parse_ai_strategy(text):
 # --- the rules author ------------------------------------------------------------------------------------------------------
 
 def _range_params(rng):
+    from cveFeed.correlation import named_build
     out = {}
     for src, dst in (('introduced', 'introduced'), ('fixed', 'fixed'), ('lastAffected', 'last_affected'), ('last_affected', 'last_affected')):
         value = rng.get(src)
+        value = named_build(value) or value  # "10.3 HF1 (10.3.0.105)" is build 10.3.0.105
         if isinstance(value, str) and _VERSION.match(value) and value not in ('0', '0.0', '0.0.0'):
             out[dst] = value
     return out
@@ -932,7 +939,8 @@ def merge_strategies(base, extra):
     """``base`` with the checks of ``extra`` whose ids it lacks, keeping each list within MAX_CHECKS. For the written guidance, ``extra``
     wins where it has something and ``base`` fills the rest."""
     if not base:
-        return extra
+        # a model's answer never brings a precondition rule into a record (the rule store alone writes one)
+        return {k: v for k, v in extra.items() if k != 'precond'} if isinstance(extra, dict) else extra
     if not extra:
         return base
     merged = dict(base)
@@ -949,7 +957,18 @@ def merge_strategies(base, extra):
     merged.pop('requires_features', None)
     if base.get('requires_features'):
         merged['requires_features'] = base['requires_features']
+    # the precondition rule (cveFeed.precond_author) is the record's own, set once by the rule store: kept from ``base`` only
+    merged.pop('precond', None)
+    if base.get('precond'):
+        merged['precond'] = base['precond']
     return merged
+
+
+def keep_precond(strategy, old):
+    """``strategy`` with the precondition rule of the record it replaces (``old``): a rewrite from the rules keeps a model's rule."""
+    if isinstance(old, dict) and old.get('precond') and isinstance(strategy, dict):
+        return {**strategy, 'precond': old['precond']}
+    return strategy
 
 
 # --- what the strategy means: rendering and the validation profile -----------------------------------------------------------
@@ -1068,6 +1087,45 @@ def validation_profile(strategy, cvss_vector=''):
                               'the file itself, never from a ?ver= string or the file name alone. A hit proves that version is on the page, '
                               'not that the page is exploitable: that depends on how the page uses it.')
     return out
+
+
+# A remote check that sends a request whose answer an affected host changes (a template, a request, a script). A record with none of these reads
+# only what a host announces (a banner, a header, a fingerprint), and an AI scan template cannot test that either: every such draft was
+# refused at its fixture, because the CVE data does not say what an affected host shows.
+BEHAVIOR_KINDS = ('nuclei_template', 'http_probe', 'nse_script')
+
+
+def banner_only(strategy):
+    """True when a detection record's only check from outside is a version read (``version_banner``): its ``remote_determinable`` is
+    partial or no and no remote check sends a request (``BEHAVIOR_KINDS``). For such a CVE a version match is the check, so no scan template
+    is drafted for it. A record that names no remote check at all, or none yet, is not banner only."""
+    if not isinstance(strategy, dict):
+        return False
+    profile = strategy.get('validation')
+    if not isinstance(profile, dict) or profile.get('remote_determinable') not in ('partial', 'no'):
+        return False
+    kinds = {c.get('kind') for c in (strategy.get('remote_checks') or []) if isinstance(c, dict)}
+    return 'version_banner' in kinds and not kinds & set(BEHAVIOR_KINDS)
+
+
+# A remote check whose answer a drafted template can be tested on: a request with a matcher (``http_probe`` always carries expect_contains or
+# expect_absent, ``_p_http_probe``) or a template. A script read (``nse_script``: every reviewed script reads what the host announces, its
+# headers, certificate or OS) and a version read show what a host says it runs, not what an affected host answers, so a draft built on them was
+# refused at its fixture every time: the CVE data does not say what an affected host shows.
+TEMPLATE_TESTABLE_KINDS = ('nuclei_template', 'http_probe')
+
+
+def draft_decidable(strategy):
+    """True when a detection record says a check from outside can decide the CVE: its ``remote_determinable`` is yes, or one of its remote
+    checks is a request a template can be tested on (``TEMPLATE_TESTABLE_KINDS``). Only such a CVE gets an AI scan template draft; any other
+    (no record yet, a record with no validation block, a version or script read only) ends as a version match, at most likely, and the CVE
+    page says why no check was written."""
+    if not isinstance(strategy, dict):
+        return False
+    profile = strategy.get('validation')
+    if isinstance(profile, dict) and profile.get('remote_determinable') == 'yes':
+        return True
+    return any(isinstance(c, dict) and c.get('kind') in TEMPLATE_TESTABLE_KINDS for c in (strategy.get('remote_checks') or []))
 
 
 def banner_reading(check):

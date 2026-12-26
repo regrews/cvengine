@@ -8,6 +8,7 @@ answer and sends it back. The server decides what happens next; nothing here cha
   validates it with the same validators it used when it called the model itself."""
 import json
 import logging
+import secrets
 import time
 
 from cvengine_reviewer import guard, llm, profiles, prompts
@@ -42,7 +43,8 @@ def measured_call(server, stage, provider, system, user, schema, max_tokens, eff
                 raise
         else:
             report.update(status='succeeded', model=model, input_tokens=usage.get('input_tokens'), output_tokens=usage.get('output_tokens'),
-                          cache_read_tokens=usage.get('cache_read_tokens'), cache_write_tokens=usage.get('cache_write_tokens'))
+                          cache_read_tokens=usage.get('cache_read_tokens'), cache_write_tokens=usage.get('cache_write_tokens'),
+                          reasoning_tokens=usage.get('reasoning_tokens'))
             return text, usage, model
         finally:
             report['duration_ms'] = int((time.monotonic() - started) * 1000)
@@ -90,7 +92,9 @@ def review_one(server, provider, packet):
     """Review one packet and send the verdict. Returns the server's answer, or None when the model gave no usable answer (reported to the
     server, which keeps the finding out of the queue for a day) or a call failed (the lease runs out and it is handed out again later)."""
     try:
-        text, usage, model = measured_call(server, 'finding_review', provider, prompts.REVIEW_SYSTEM, review_message(packet), prompts.REVIEW_SCHEMA,
+        # the operator's review policies the server sent with the packet (issue 1159), appended in their own sections; none = the prompt unchanged
+        system = prompts.with_policies(prompts.REVIEW_SYSTEM, packet.get('review_policy') or {})
+        text, usage, model = measured_call(server, 'finding_review', provider, system, review_message(packet), prompts.REVIEW_SCHEMA,
                                            REVIEW_MAX_TOKENS, effort='medium')
         answer = guard.parse_reply(text, prompts.REVIEW_REPLY_SCHEMA)
     except llm.ModelError as exc:
@@ -197,8 +201,14 @@ class JobError(ValueError):
     """A job the server sent that this container will not run (malformed)."""
 
 
+# The key of the pipeline jobs' fence nonces (``guard.fence``): made at start and never sent anywhere, so no data can know its marker, while the
+# same block (one host's context, asked about for each of its findings) is the same text in each prompt and a provider's prompt cache serves it.
+_FENCE_KEY = secrets.token_bytes(32)
+
+
 def job_message(job):
-    """The user message of a pipeline job: its parts in order, text as the server wrote it and data fenced with a fresh nonce each."""
+    """The user message of a pipeline job: its parts in order, text as the server wrote it and data fenced, each block's nonce keyed to the block
+    (``_FENCE_KEY``)."""
     parts = job.get('parts')
     if not isinstance(parts, list) or not parts or len(parts) > 20:
         raise JobError('a job has from 1 to 20 parts')
@@ -207,7 +217,7 @@ def job_message(job):
         if not isinstance(part, dict):
             raise JobError('a part is an object')
         if 'fence' in part:
-            out.append(guard.fence(str(part['fence']), part.get('data'))[0])
+            out.append(guard.fence(str(part['fence']), part.get('data'), key=_FENCE_KEY)[0])
         elif isinstance(part.get('text'), str):
             out.append(part['text'])
         else:
@@ -227,7 +237,8 @@ def job_image(job):
 
 def run_job(server, provider, job):
     """Run one pipeline job and send the answer (or the failure, by category) back. Returns ``(server's answer, failure category)``: the
-    category is '' when the model answered, for the caller's back-off."""
+    category is '' when the model answered, for the caller's back-off. A failed call adds a third item, the seconds a rate limited provider
+    asked to wait (None when it named none)."""
     ref, lease = job.get('id'), job.get('lease')
     try:
         system = job.get('system')
@@ -248,7 +259,7 @@ def run_job(server, provider, job):
                 body[key] = getattr(exc, key)
         if llm.usage_limit_message(exc):
             body['provider_message'] = llm.usage_limit_message(exc)  # the server's alert names the pause (and its resume date) from this
-        return server.job_result(ref, body), llm.failure_category(exc)
+        return server.job_result(ref, body), llm.failure_category(exc), getattr(exc, 'retry_after', None)
     body = {'lease': lease, 'text': text[:JOB_REPLY_LIMIT], 'calls': calls[:8], 'provider': provider.get('provider'),
             'model': str(model)[:200]}
     return server.job_result(ref, body), ''

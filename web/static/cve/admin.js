@@ -20,6 +20,8 @@ import { nessusPanel } from "/staticfiles/cve/nessus-panel.js";
 import { watchdogPanel } from "/staticfiles/cve/watchdog-panel.js";
 
 import { legacyAdminTarget } from "/staticfiles/cve/admin-legacy-logic.js";
+import { orgCell } from "/staticfiles/cve/admin-projects.js";
+import { canSee, scopeBlock, scopeCell, scopeFilter, searchText } from "/staticfiles/cve/admin-people.js";
 
 // The Agents tab moved: Sentinels have their own page, and the rest of its work is on the API keys page.
 const moved = legacyAdminTarget(location.hash);
@@ -94,8 +96,10 @@ async function usersTab(panel) {
     placeholder: "Search people",
     "aria-label": "Search people",
   });
+  const where = scopeFilter(orgs.results, projects.results); // "Can see: any / an organization / a project"
   tools.append(
     q,
+    ...(where ? [where] : []),
     button(
       "+ New person",
       () =>
@@ -110,11 +114,11 @@ async function usersTab(panel) {
     const term = q.value.toLowerCase();
     const rows = users.results.filter(
       (u) =>
-        !term ||
-        `${u.username} ${u.name} ${u.email}`.toLowerCase().includes(term),
+        (!term || searchText(u).includes(term)) &&
+        (!where || canSee(u, where.value, projects.results)),
     );
     if (!rows.length) {
-      list.append(el("p", "empty", "Nobody here yet."));
+      list.append(el("p", "empty", term || (where && where.value) ? "Nobody matches." : "Nobody here yet."));
       return;
     }
     list.append(
@@ -137,6 +141,7 @@ async function usersTab(panel) {
             },
           },
           { label: "Role", render: (u) => u.role_label },
+          { label: "Scope", render: scopeCell },
           {
             label: "Two-step",
             render: (u) =>
@@ -185,6 +190,7 @@ async function usersTab(panel) {
     );
   };
   q.addEventListener("input", draw);
+  if (where) where.addEventListener("change", draw);
   draw();
 }
 const reset = (panel) => {
@@ -295,6 +301,7 @@ function manageUser(u, orgs, projects, done) {
         "note",
         `${u.username} · joined ${shortDate(u.date_joined)} · last sign-in ${shortDate(u.last_login)}`,
       ),
+      scopeBlock(u),
       field("First name", first),
       field("Last name", last),
       field("Email", email),
@@ -552,6 +559,37 @@ function openOrgApiKeys(o) {
 }
 
 // "Addresses we must never scan": a plain list of IPv4/IPv6 addresses and networks the server never sends work to, whatever name leads there.
+// The AI review policy of one organization or project (issue 1159): plain text the AI reviewer gets after the built-in rules. A person writes
+// it here; the API refuses an agent. Empty clears it.
+function openReviewPolicy(title, url) {
+  dialog(title, async (body, close) => {
+    body.append(
+      el(
+        "p",
+        "note",
+        "Optional plain text for the AI reviewer of this scope, added after the built-in rules (those still decide how scanned data is treated and the answer format). The most specific policy wins: project over organization over server. Leave it empty for none. A change asks the AI reviewer again about this scope's findings, within the daily limits.",
+      ),
+    );
+    const area = el("textarea", "", null, { rows: "8", maxlength: "4000", "aria-label": title });
+    body.append(field("Review policy (4000 characters at most)", area));
+    const current = await api("GET", url);
+    area.value = current.text || "";
+    const actions = el("div", "actions");
+    actions.append(
+      button(
+        "Save",
+        async () => {
+          const saved = await api("PUT", url, { text: area.value });
+          toast(saved.hash ? "Review policy saved" : "Review policy cleared");
+          close();
+        },
+        "btn sm",
+      ),
+    );
+    body.append(actions);
+  });
+}
+
 function openOrgExcludedAddresses(o) {
   dialog(`${o.name}: addresses we must never scan`, (body, close) => {
     body.append(
@@ -611,7 +649,7 @@ function openOrgExcludedAddresses(o) {
     body.append(field("Address or network", cidr), field("Note", note));
     async function add(confirm_broad) {
       const r = await api("POST", `${A}/orgs/${o.id}/excluded-addresses`, { cidr: cidr.value, note: note.value, confirm_broad });
-      toast(r.cancelled_tasks ? `Added; ${r.cancelled_tasks} waiting task(s) cancelled` : "Added");
+      toast(r.cancelled_tasks ? `Added; ${r.cancelled_tasks} waiting task(s) canceled` : "Added");
       cidr.value = "";
       note.value = "";
       draw();
@@ -702,6 +740,13 @@ async function orgsTab(panel) {
   if (!orgs.length) panel.append(el("p", "empty", "No organizations."));
   orgs.forEach((o) => {
     const card = el("section", "card org-card");
+    if (o.deleting) {
+      // the background job is removing it: no actions, and the card goes when it is done (watchDeletions)
+      card.append(el("h2", "", `Deleting ${o.name}...`));
+      card.dataset.deleting = String(o.id);
+      panel.append(card);
+      return;
+    }
     card.append(el("h2", "", o.name));
     card.append(
       el(
@@ -742,6 +787,7 @@ async function orgsTab(panel) {
         "btn ghost sm",
       ),
       button("API keys", () => openOrgApiKeys(o), "btn ghost sm"),
+      button("Review policy", () => openReviewPolicy(`${o.name}: review policy`, `${A}/orgs/${o.id}/review-policy`), "btn ghost sm"),
       button("Addresses we must never scan", () => openOrgExcludedAddresses(o), "btn ghost sm"),
     );
     if (me.is_superuser) {
@@ -755,11 +801,11 @@ async function orgsTab(panel) {
               ) !== o.name
             )
               return;
-            const r = await api("DELETE", `${A}/orgs/${o.id}`, {
+            await api("DELETE", `${A}/orgs/${o.id}`, {
               confirm: o.name,
               delete_projects: true,
             });
-            toast(`Deleted (${r.projects_deleted} projects)`);
+            toast(`Deleting ${o.name}...`);
             orgsTab(reset(panel));
           },
           "btn ghost sm",
@@ -769,6 +815,29 @@ async function orgsTab(panel) {
     card.append(row);
     panel.append(card);
   });
+  watchDeletions(panel, "orgs");
+}
+
+// A project or organization being deleted is listed as "Deleting NAME..." while the background job removes its rows (cveFeed.tenant_delete).
+// Every few seconds the list is read again and the row of each one that is gone is taken out of the page; nothing else on it is redrawn.
+function watchDeletions(panel, path) {
+  const check = async () => {
+    const marks = [...panel.querySelectorAll("[data-deleting]")];
+    if (!marks.length || !panel.isConnected) return;
+    let data;
+    try {
+      data = await api("GET", `${A}/${path}`);
+    } catch (_) {
+      setTimeout(check, 15000);
+      return;
+    }
+    const still = new Set(data.results.filter((r) => r.deleting).map((r) => String(r.id)));
+    marks.forEach((m) => {
+      if (!still.has(m.dataset.deleting)) (m.closest("tr, section") || m).remove();
+    });
+    setTimeout(check, 5000);
+  };
+  setTimeout(check, 5000);
 }
 
 // ---------------------------------------------------------------------------- projects
@@ -818,18 +887,34 @@ async function projectsTab(panel) {
   panel.append(
     table(
       [
-        { label: "Project", render: (p) => p.name },
-        { label: "Organization", render: (p) => p.org_name },
+        {
+          label: "Project",
+          render: (p) => {
+            if (!p.deleting) return p.name;
+            const line = el("span", "note", `Deleting ${p.name}...`);
+            line.dataset.deleting = String(p.id);
+            return line;
+          },
+        },
+        // with two or more organizations: a choice and Save, which moves the whole project (admin-projects.js); the page then loads again,
+        // so the top bar's organization and project choices show where it went
+        { label: "Organization", render: (p) => orgCell(p, orgs.results, () => location.reload()) },
         {
           label: "",
           render: (p) => {
             const box = el("div", "row-actions");
+            if (p.deleting) return box; // being deleted: nothing to open or delete
             box.append(
               Object.assign(el("a", "btn ghost sm", "Open"), {
                 href: `/cve/${p.slug}/targets/`,
                 style:
                   "display:inline-flex;align-items:center;text-decoration:none",
               }),
+              button(
+                "Review policy",
+                () => openReviewPolicy(`${p.name}: review policy`, `${A}/projects/${p.id}/review-policy`),
+                "btn ghost sm",
+              ),
               button(
                 "Delete",
                 async () => {
@@ -842,7 +927,7 @@ async function projectsTab(panel) {
                   await api("DELETE", `${A}/projects/${p.id}`, {
                     confirm: p.name,
                   });
-                  toast("Project deleted");
+                  toast(`Deleting ${p.name}...`);
                   projectsTab(reset(panel));
                 },
                 "btn ghost sm",
@@ -855,6 +940,7 @@ async function projectsTab(panel) {
       projects.results,
     ),
   );
+  watchDeletions(panel, "projects");
 }
 
 // ---------------------------------------------------------------------------- timings (App Admin)

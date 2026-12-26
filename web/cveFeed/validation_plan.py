@@ -34,7 +34,7 @@ SYSTEM = ai_prompts.compose('validation_plan', "First read host_metadata: every 
           "WAF or hosting edge, certificates, the operating system guess, earlier probe and check results and the host's other CVE "
           "matches. Then say which missing fact decides the question: the product's version, which look-alike product it is (nginx, "
           "ingress-nginx and nginx-ui are different software), whether an edge hides the origin, or local state that no network check "
-          "can read. Choose only checks that can establish that fact. Kind fact_probe is a catalogue of read-only version and identity "
+          "can read. Choose only checks that can establish that fact. Kind fact_probe is a catalog of read-only version and identity "
           "probes the application runs itself; prefer it whenever a version or identity is missing. Kind script_read reads a JavaScript "
           "library's version again from the script files the page loads (the file's own banner, which copy runs): it is the check for "
           "a client-side library, where nmap and a HEAD see nothing, and a version it reads is not proof the page is exploitable. "
@@ -348,6 +348,9 @@ def generate_candidate(project_id, cve, provider):
     (``plan``'s second value)."""
     if not provider:
         return {'status': 'unavailable', 'reason': 'AI provider is not configured'}
+    skip = templategen.skip_draft_reason(cve)
+    if skip:  # no check from outside decides it, or a version match is its check: a draft would only be refused at its fixture
+        return {'status': 'not_needed', 'reason': skip}
     signature = hashlib.sha256(f'validation-template-v1:{project_id}:{cve.cve_id}'.encode()).hexdigest()[:40]
     claim, why = _reserve(project_id, signature)
     if claim is None:

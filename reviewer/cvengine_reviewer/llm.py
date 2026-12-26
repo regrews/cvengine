@@ -47,12 +47,31 @@ class ModelError(RuntimeError):
     categories, provider_auth, output_truncated and the rest). ``http_status``, ``stop_reason`` and ``hint`` (the start of a refused
     request's body, lower-cased, read only to tell what was refused) are set where known."""
 
-    def __init__(self, message, category, http_status=None, stop_reason=None, hint=''):
+    def __init__(self, message, category, http_status=None, stop_reason=None, hint='', retry_after=None):
         super().__init__(message)
         self.category = category
         self.http_status = http_status
         self.stop_reason = stop_reason
         self.hint = hint
+        self.retry_after = retry_after  # seconds a rate limited provider asked to wait (its Retry-After header), None when it named none
+
+
+RETRY_AFTER_MAX = 300  # a Retry-After longer than five minutes is read as five minutes: the loop asks again then, at a lower pace
+
+
+def retry_after_seconds(headers):
+    """The wait a 429 asked for, in seconds (``Retry-After`` as a number of seconds, or ``retry-after-ms``), bounded to 1 to
+    ``RETRY_AFTER_MAX``; None when the provider named none or the value is unreadable (an HTTP date is not read)."""
+    if headers is None:
+        return None
+    try:
+        millis = headers.get('retry-after-ms')
+        value = float(millis) / 1000 if millis not in (None, '') else float(headers.get('retry-after'))
+    except (TypeError, ValueError):
+        return None
+    if value != value or value < 0:  # NaN or negative
+        return None
+    return int(min(RETRY_AFTER_MAX, max(1, round(value))))
 
 
 USAGE_LIMIT = re.compile(r'usage limit|regain access')  # the provider's refusal body is lower-cased in ``hint``
@@ -89,7 +108,7 @@ def call(provider, system, user, schema, max_tokens, effort='medium'):
         return _anthropic(provider, system, user, schema, max_tokens, effort)
     if name == 'ollama':
         return _ollama(provider, system, user, schema, max_tokens)
-    return _openai_compatible(provider, system, user, schema, max_tokens)
+    return _openai_compatible(provider, system, user, schema, max_tokens, effort)
 
 
 def _anthropic(provider, system, user, schema, max_tokens, effort):
@@ -115,7 +134,8 @@ def _anthropic(provider, system, user, schema, max_tokens, effort):
     except anthropic.NotFoundError as exc:
         raise ModelError(f'the provider does not know the model {model!r}', 'model') from exc
     except anthropic.RateLimitError as exc:
-        raise ModelError('rate limited by the provider', 'rate_limit') from exc
+        raise ModelError('rate limited by the provider', 'rate_limit',
+                         retry_after=retry_after_seconds(getattr(getattr(exc, 'response', None), 'headers', None))) from exc
     except anthropic.APIStatusError as exc:
         raise ModelError(f'the provider answered HTTP {exc.status_code}', 'http') from exc
     except anthropic.APIConnectionError as exc:
@@ -140,7 +160,8 @@ def _post(url, headers, body, timeout):
             raw = response.read(MAX_REPLY_BYTES + 1)
     except urllib.error.HTTPError as exc:
         category = 'auth' if exc.code in (401, 403) else 'rate_limit' if exc.code == 429 else 'http'
-        raise ModelError(f'the provider answered HTTP {exc.code}', category) from None
+        raise ModelError(f'the provider answered HTTP {exc.code}', category,
+                         retry_after=retry_after_seconds(exc.headers) if exc.code == 429 else None) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ModelError(f'could not reach the provider ({type(exc).__name__})', 'network') from None
     if len(raw) > MAX_REPLY_BYTES:
@@ -151,7 +172,7 @@ def _post(url, headers, body, timeout):
         raise ModelError('the provider sent something that is not JSON', 'shape') from None
 
 
-def _openai_compatible(provider, system, user, schema, max_tokens):
+def _openai_compatible(provider, system, user, schema, max_tokens, effort=None):
     name = provider.get('provider') or 'openai'
     base = (provider.get('base_url') or DEFAULT_BASES.get(name, DEFAULT_BASES['openai'])).rstrip('/')
     if base.endswith('/chat/completions'):
@@ -161,6 +182,8 @@ def _openai_compatible(provider, system, user, schema, max_tokens):
             'response_format': {'type': 'json_schema', 'json_schema': {'name': 'answer', 'strict': True, 'schema': guard.for_provider(schema)}}}
     body['max_completion_tokens' if name == 'openai' else 'max_tokens'] = max_tokens
     body.update(pinned(name))
+    if effort and profiles.reasoning_mechanism(name, body['model']) == 'effort':
+        body.update(profiles.reasoning_plan(name, body['model'], effort)[0])  # earlier versions sent nothing: the model default (medium)
     timeout = float(provider.get('timeout') or 120)
     try:
         data = _post(f'{base}/chat/completions', headers, body, timeout)
@@ -177,7 +200,10 @@ def _openai_compatible(provider, system, user, schema, max_tokens):
     if choice.get('finish_reason') == 'length':
         raise ModelError('the answer was cut off at the reply limit', 'truncated')
     usage = data.get('usage') or {}
-    return text or '', {'input_tokens': int(usage.get('prompt_tokens') or 0), 'output_tokens': int(usage.get('completion_tokens') or 0)}, \
+    counts = {'input_tokens': int(usage.get('prompt_tokens') or 0), 'output_tokens': int(usage.get('completion_tokens') or 0)}
+    if _reasoning_tokens(data) is not None:
+        counts['reasoning_tokens'] = _reasoning_tokens(data)
+    return text or '', counts, \
         str(data.get('model') or provider.get('model') or '')
 
 
@@ -329,7 +355,8 @@ def _http(name, url, headers, body, timeout, connect_timeout, limit):
         except (OSError, ValueError):
             hint = ''
         category = 'provider_auth' if status in (401, 403) else 'provider_rate_limit' if status == 429 else 'provider_http'
-        raise ModelError(f'{name} HTTP request failed (status {status})', category, http_status=status, hint=hint) from None
+        raise ModelError(f'{name} HTTP request failed (status {status})', category, http_status=status, hint=hint,
+                         retry_after=retry_after_seconds(exc.headers) if status == 429 else None) from None
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, _ConnectTimeout):
             raise ModelError(f'{name} connection timed out', 'provider_connect_timeout') from None
@@ -452,27 +479,54 @@ def resolve_model(target):
 
 # ------------------------------------------------------------------------------------------------------------------ request shape
 
-def reply_limit(target, options, factor=None):
-    """The reply limit to send, or None to send none. The operator's limit is the ANSWER room when they set one; else the stage's own (a
-    self-hosted server) or at least the profile's default (Anthropic); OpenAI and OpenRouter get none. The thinking reserve of the model
-    (``profiles.thinking_reserve``, by the Reasoning setting) is added on top, so reasoning cannot take the room of the answer. ``factor``
-    lengthens the answer room; ``_reply_limit`` in ``options`` is the exact limit of a retry (see ``retry_limit``)."""
-    if options.get('_reply_limit'):
-        return int(options['_reply_limit'])
+def stage_effort(target, options):
+    """``options`` for this request once the stage's own reasoning level is applied. The server sends ``stage_reasoning`` (``ai_profiles.STAGE_REASONING``)
+    only when the operator chose no Reasoning level; it is used only on a model whose effort is a request field (OpenAI's o-series, GPT-5 and GPT-6
+    families; ``off`` only on a model that can be switched off, ``profiles.openai_off_effort``), and such a request then also gets a reply limit where the provider is otherwise sent none: the stage's answer room plus the level's
+    thinking reserve (``_stage_cap``, read by ``_room``). Any other provider or model, or a level the operator set, leaves the request as it was."""
+    level = options.get('stage_reasoning')
+    if target.reasoning is not None or level not in profiles.REASONING_LEVELS:
+        return options
+    if profiles.reasoning_mechanism(target.name, target.model) != 'effort':
+        return options
+    if level == 'off' and not profiles.reasoning_plan(target.name, target.model, 'off')[0]:
+        return options  # a model that cannot be switched off (the o-series) keeps its own default, as before
+    target.reasoning = level
+    return {**options, '_stage_cap': True}
+
+
+def _room(target, options):
+    """``(answer room, thinking reserve)`` of a request: the operator's limit when they set one, else the stage's own (a self-hosted server) or at
+    least the profile's default (Anthropic), with the model's thinking reserve by the Reasoning setting; OpenAI and OpenRouter get none, except a
+    request that runs at its stage's own level (``stage_effort``), which gets its stage's room and that level's reserve."""
     answer = target.max_tokens
     if answer is None:
         answer = profiles.answer_room(target.profile, _number('max_tokens', options.get('max_tokens')))
+    reserve = profiles.thinking_reserve(target.name, target.model, target.reasoning)
+    if not answer and options.get('_stage_cap'):
+        answer = _number('max_tokens', options.get('max_tokens')) or 0
+        reserve = profiles.THINKING_RESERVE.get(target.reasoning, 0)
+    return answer, reserve
+
+
+def reply_limit(target, options, factor=None):
+    """The reply limit to send, or None to send none. The operator's limit is the ANSWER room when they set one; else the stage's own (a
+    self-hosted server) or at least the profile's default (Anthropic); OpenAI and OpenRouter get none unless the request runs at its stage's own
+    reasoning level (``stage_effort``). The thinking reserve of the model (``profiles.thinking_reserve``, by the Reasoning setting) is added on
+    top, so reasoning cannot take the room of the answer. ``factor`` lengthens the answer room; ``_reply_limit`` in ``options`` is the exact limit
+    of a retry (see ``retry_limit``)."""
+    if options.get('_reply_limit'):
+        return int(options['_reply_limit'])
+    answer, reserve = _room(target, options)
     if not answer:
         return None
-    return profiles.reply_total(answer, profiles.thinking_reserve(target.name, target.model, target.reasoning), factor)
+    return profiles.reply_total(answer, reserve, factor)
 
 
 def retry_limit(target, options, sent):
     """The limit of the one retry of a reply cut off at ``sent`` (see ``profiles.retry_total``), or 0 when there is none to ask for."""
-    answer = target.max_tokens
-    if answer is None:
-        answer = profiles.answer_room(target.profile, _number('max_tokens', options.get('max_tokens')))
-    return profiles.retry_total(answer, profiles.thinking_reserve(target.name, target.model, target.reasoning), sent)
+    answer, reserve = _room(target, options)
+    return profiles.retry_total(answer, reserve, sent)
 
 
 def reasoning_fields(target, cap):
@@ -604,6 +658,27 @@ def _usage(target, data):
             number(details.get('cached_tokens')), None)
 
 
+def _reasoning_tokens(data):
+    """The reasoning tokens of one OpenAI-style answer (``usage.completion_tokens_details.reasoning_tokens``, billed as output), or None."""
+    usage = data.get('usage') if isinstance(data, dict) else None
+    details = usage.get('completion_tokens_details') if isinstance(usage, dict) else None
+    value = details.get('reasoning_tokens') if isinstance(details, dict) else None
+    return value if isinstance(value, int) and 0 <= value <= 10_000_000 else None
+
+
+# Flex processing (``service_tier: "flex"``): OpenAI's and Azure's half-price tier for work that can wait, which may answer 429 when its capacity
+# is short and never falls back by itself. The server asks for it on background stages (``options['service_tier']``); a refusal (429, or a 400
+# from a model or deployment without Flex) is asked once more at the normal tier, and a 400 keeps that provider and model off Flex for an hour.
+FLEX_PROVIDERS = ('openai',)
+_NO_FLEX = {}  # (provider, base_url, model) -> expiry
+
+
+def _flex_wanted(target, options):
+    if options.get('service_tier') != 'flex' or target.name not in FLEX_PROVIDERS:
+        return False
+    return _NO_FLEX.get((target.name, target.base_url, target.model), 0) < time.time()
+
+
 def _cached_system(url, model, system, options):
     """``system`` as one text block marked for Anthropic's prompt cache with the job's ``cache_ttl`` ('5m' or '1h', set by the server per
     stage), or ``system`` unchanged: when the job names no lifetime, when the request does not go to Anthropic's own host (a gateway may
@@ -649,6 +724,8 @@ def _request(target, system, user, schema, options, image, factor, level):
         content = user
     body = {'model': model, 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
             **_openai_options(target, options, factor)}
+    if options.get('_flex'):
+        body['service_tier'] = 'flex'
     if level == 'json_schema':
         body['response_format'] = {'type': 'json_schema', 'json_schema': {'name': str(options.get('schema_name') or 'answer')[:40],
                                                                            'strict': True, 'schema': schema}}
@@ -678,14 +755,22 @@ def _attempt(target, system, user, schema, options, image, factor, calls):
     try:
         levels = () if image else structured_levels(target, schema)
         levels = levels or ('none',)
+        flex = _flex_wanted(target, options)
         while True:
-            url, headers, body = _request(target, system, user, schema, options, image, factor, levels[0])
+            url, headers, body = _request(target, system, user, schema, {**options, '_flex': flex}, image, factor, levels[0])
             try:
                 last['data'] = _http(target.name, url, headers, body, target.request_timeout, target.connect_timeout, MAX_COMPLETION_BYTES)
                 if levels[0] != 'none' and len(levels) > 1:
                     _text(target, last['data'])  # an empty answer under a constraint is a reason to ask without it
                 break
             except ModelError as error:
+                if flex and error.http_status in (400, 429):
+                    if error.http_status == 400:
+                        _NO_FLEX[(target.name, target.base_url, target.model)] = time.time() + 3600
+                    logger.info('%s: the Flex tier answered %s; asking at the normal tier', target.name, error.http_status)
+                    record['flex_refused'] = True
+                    flex = False
+                    continue
                 if len(levels) > 1 and levels[0] != 'none' and (_refused_structure(error) or error.category == 'empty_response'):
                     _STRUCTURED[(target.name, target.base_url, target.model)] = (time.time() + 3600, levels[1])
                     logger.info('%s does not take structured output (%s); using %s', target.name, levels[0], levels[1])
@@ -706,7 +791,11 @@ def _attempt(target, system, user, schema, options, image, factor, calls):
     finally:
         counts = _usage(target, last.get('data'))
         actual = last.get('data', {}).get('model') if isinstance(last.get('data'), dict) else ''
+        tier = last.get('data', {}).get('service_tier') if isinstance(last.get('data'), dict) else None
+        if isinstance(tier, str) and re.fullmatch(r'[a-z_]{1,16}', tier):
+            record['service_tier'] = tier  # the tier the provider says it billed (``flex`` is half price)
         record.update(input_tokens=counts[0], output_tokens=counts[1], cache_read_tokens=counts[2], cache_write_tokens=counts[3],
+                      reasoning_tokens=_reasoning_tokens(last.get('data')),
                       stop_reason=_stop_reason(last.get('data')), actual_model=str(actual or '')[:200], started_at=int(started), duration_ms=max(0, int((time.monotonic() - tick) * 1000)))
         calls.append(record)
 
@@ -780,6 +869,7 @@ def complete(block, system, user, schema=None, options=None, image=None):
         except ModelError as error:
             calls.append({'status': 'failed', 'category': error.category, 'model': target.model, 'started_at': int(time.time()), 'duration_ms': 0})
             raise
+        options = stage_effort(target, options)
         try:
             return _answer(target, system, user, schema, options, image, calls), calls, target.model
         except ModelError as error:

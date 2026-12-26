@@ -9,6 +9,7 @@ Start with the [project README](../README.md) for what cvENGINE is and how to in
 | [FRONTEND.md](FRONTEND.md)             | The interface: design system, the left rail, every page and route, the Overview (formerly Live) dashboard, Hosts, Findings, Suppliers, Sentinels, Settings, PDF reports, the rebuilding page, themes, and keyboard shortcuts |
 | [SITUATIONS.md](SITUATIONS.md)         | The Situations page: what needs you, one host at a time, ranked, with a plain narrative, how the rank is decided, and the REST and MCP that give an agent the same answer |
 | [REPORTING.md](REPORTING.md)           | The Reporting page: findings and hosts reports of a project or an organization as PDF or CSV, who may ask for what, and the REST and MCP routes                           |
+| [EMAIL.md](EMAIL.md)                   | The weekly and monthly email: what needs you first, how each item is described, what counts as confirmed, settings, ownership checks and New in cvENGINE |
 | [NOTIFICATIONS.md](NOTIFICATIONS.md)   | Emergency emails: who gets an email when a CVE turns fire on a project's host, the defaults, the hold, the summary and the hourly limit, and how to turn them off |
 | [SEARCH.md](SEARCH.md)                 | Shodan-style search over your inventory: filters, examples, the Shodan equivalents, and saved searches with alerts                                                                        |
 | [FIRE-SMOKE-ICE.md](FIRE-SMOKE-ICE.md) | How cvENGINE rates every CVE and why                                                                                                                                                      |
@@ -24,13 +25,14 @@ Start with the [project README](../README.md) for what cvENGINE is and how to in
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Services, stack, main models, Sentinels, where AI is used, and the code layout                     |
 | [PIPELINE.md](PIPELINE.md)         | How a target becomes findings: stages, triage, changes, CVE intelligence, schedules                |
 | [CVE-INTAKE.md](CVE-INTAKE.md)     | How a new CVE becomes guidance, which CVEs an outside scan can decide, and what is never a finding |
+| [CHECK-BANK.md](CHECK-BANK.md)     | The shared check bank: detection records one server's AI model wrote, exported and checked for use by other servers |
 
 ## Scanning from your own networks, and more sources
 
 | Document                               | What it covers                                                                                                                                                                                                         |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [SENTINELS.md](SENTINELS.md)           | Sentinels: scaling scans across machines, and scanning private networks                                                                                                                                            |
-| [BUILTIN-SCANNER.md](BUILTIN-SCANNER.md) | The built-in scanner: the scanner every install starts, what runs in it, how it enrols, why it is the last resort, and how to check it                                                                              |
+| [BUILTIN-SCANNER.md](BUILTIN-SCANNER.md) | The built-in scanner: the scanner every install starts, what runs in it, how it enrolls, why it is the last resort, and how to check it                                                                              |
 | [SCANNER-ARCHITECTURE.md](SCANNER-ARCHITECTURE.md) | The 1.4 design: one scanner for cvENGINE, the kinds of the result contract, asynchronous stages, the scanner-offline reading and what each phase moved |
 | [AI-REVIEWER.md](AI-REVIEWER.md) | The AI reviewer: its own locked-down container that reviews every open finding once and checks operations, and how it resists prompt injection |
 | [WATCHDOG.md](WATCHDOG.md) | The outer watchdog: a process outside the workers that restarts a missing or hung lane, lifts a starved discovery pool, feeds idle Sentinels, stands down during an update, checks that each fix worked and tells you when it could not |

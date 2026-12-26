@@ -19,8 +19,10 @@ reviewer to serve the queue (``CVENGINE_REVIEWER=0``, the container down, scanni
 A job never answered within ``TTL`` expires and its stage is told, so the work is asked again by the stage's own sweep.
 """
 import hashlib
+import itertools
 import json
 import logging
+import os
 import re
 import secrets
 from datetime import timedelta
@@ -47,6 +49,10 @@ PACKET_MAX = 1_000_000           # bytes of a job's packet without its image
 BATCH_BYTES = 6_000_000          # bytes of jobs handed out in one answer
 BATCH_MAX = 20
 WINDOW = 200                     # queued jobs looked at per hand-out (some may wait for tomorrow's budget)
+BULK_PRIORITY = 6                # jobs of this priority and above are bulk work (CVE guidance, templates, targeting, host reviews), see next_jobs
+BULK_SHARE = 4                   # one slot in this many of a hand-out is kept for bulk work while urgent jobs are queued
+BULK_WINDOW = 50                 # queued jobs of one bulk kind looked at per hand-out
+BULK_AFTER = timedelta(minutes=2)  # bulk work that has waited this long gets its share of every hand-out
 WAITING_AFTER = timedelta(minutes=15)  # a queued job older than this means the queue is not being served
 CALLED_RECENTLY = timedelta(minutes=5)  # the container asks every 15 seconds while it has nothing (a minute's resolution on last_seen): a call this recent means it is serving
 MEDIA_TYPES = ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
@@ -64,6 +70,7 @@ HANDLERS = {
     'triage': 'cveFeed.triage',
     'local_checks': 'cveFeed.triage',
     'cve_detection': 'cveFeed.detection_author',
+    'alias_mapping': 'cveFeed.alias_author',
     'autotune_advice': 'cveFeed.autotune',
     'rdp_screenshot': 'cveFeed.rdp_shot',
     'template_generation': 'cveFeed.templategen',
@@ -193,9 +200,15 @@ def _clean_parts(parts):
 
 def enqueue(kind, stage, *, system, parts, schema=None, options=None, image=None, context=None, project=None, dedupe='', priority=5):
     """Queue one model call. Returns the job, or the open job already queued for the same ``(kind, dedupe)``."""
+    from cveFeed import review_policy
     from cveFeed.models import AIJob
     if kind not in HANDLERS:
         raise ValueError(f'unknown AI job kind {kind!r}')
+    project_id = getattr(project, 'pk', project)
+    if stage in review_policy.POLICY_STAGES:  # the review policies of the project (issue 1159): appended in their own sections, hashes kept on the job
+        from cvengine import ai_prompts
+        system = ai_prompts.with_policies(system, review_policy.layers_for(project_id))
+        context = {**dict(context or {}), 'policy': review_policy.hashes_for(project_id)}
     from cvengine.ai_profiles import STAGE_ANSWER_CAPS, stage_cache_ttl
     if stage not in STAGE_ANSWER_CAPS:  # tests/test_ai_truncation.py fails for a stage that is not in the table: a new stage must name its room
         logger.warning('AI job stage %r has no answer room in ai_profiles.STAGE_ANSWER_CAPS: it gets the default', stage)
@@ -213,7 +226,6 @@ def enqueue(kind, stage, *, system, parts, schema=None, options=None, image=None
         if image.get('media_type') not in MEDIA_TYPES or not isinstance(image.get('data'), str) or not 0 < len(image['data']) <= IMAGE_MAX:
             raise ValueError('the image is not one a job may carry')
         packet['image'] = {'media_type': image['media_type'], 'data': image['data']}
-    project_id = getattr(project, 'pk', project)
     try:
         with transaction.atomic():
             return AIJob.objects.create(kind=kind, stage=str(stage)[:40], project_id=project_id, dedupe=str(dedupe)[:80], priority=priority,
@@ -234,6 +246,16 @@ def _for_container(job, row=None):
         routed = ai_routing.model_for_stage(job.stage, row)
         if routed:
             options['model'] = routed
+    if row is not None and 'stage_reasoning' not in options:
+        # the stage's own effort (``ai_profiles.STAGE_REASONING``) when the operator chose no Reasoning level: '' on the Settings page and nothing in
+        # CVENGINE_AI_REASONING. ``default`` there means send nothing, so it sends no stage level either. The container applies it only to a model
+        # whose effort is a request field, and an older container ignores it.
+        from cvengine.ai_profiles import stage_reasoning
+        level = stage_reasoning(job.stage, options.get('model') or getattr(row, 'model', ''))
+        if level and getattr(row, 'reasoning', '') != 'default' and runtime_block(row).get('reasoning') is None:
+            options['stage_reasoning'] = level
+    if job.stage in FLEX_STAGES and flex_on() and 'service_tier' not in options:
+        options['service_tier'] = 'flex'  # used only on an OpenAI provider; an older container ignores it
     out = {'id': job.pk, 'kind': job.kind, 'stage': job.stage, 'attempt': job.attempt, 'lease': job.lease,
            'system': job.packet.get('system') or '', 'parts': job.packet.get('parts') or [], 'schema': job.packet.get('schema'),
            'options': options}
@@ -267,9 +289,53 @@ def _expire(job, now, category='expired'):
     return True
 
 
+_small_handouts = itertools.count()
+_bulk_turns = itertools.count()  # where the next hand-out's bulk turn starts (next_jobs)
+_check_handouts = itertools.count()  # the share of a hand-out reserved for writing checks (_check_slots)
+CHECK_SLOT_FLOOR = 25  # percent: at least one slot in four goes to writing checks while the reservation is on
+
+
+def _check_slots(limit, share):
+    """How many of a hand-out of ``limit`` jobs go first to writing checks (``ai_budget.CHECK_WRITING_KINDS``) that have waited: ``share``
+    percent of it, at least one slot in four, none when the share is 0. A part of a slot is served on that share of the hand-outs, so a container
+    that asks for one job at a time still gets check work on one hand-out in four."""
+    if not share:
+        return 0
+    whole, part = divmod(max(0, int(limit)) * max(int(share), CHECK_SLOT_FLOOR), 100)
+    if not part:
+        return whole
+    n = next(_check_handouts)  # spread evenly: a quarter of a slot is one hand-out in four, never 25 in a row out of 100
+    return whole + ((n + 1) * part // 100 - n * part // 100)
+
+
+def _bulk_slots(limit, share=None):
+    """How many of a hand-out of ``limit`` jobs are kept for bulk work (``BULK_PRIORITY``) that has waited: ``share`` percent of it
+    (``ai_levers.bulk_share``: 25, one in ``BULK_SHARE``, unless the auto-tuning advisor moved it within 10 to 50 or the environment pins it). A
+    part of a slot is served on that share of the hand-outs, spread evenly, so a rate limited container that asks for one job at a time still
+    serves bulk work."""
+    if share is None:
+        from cveFeed import ai_levers
+        share = ai_levers.bulk_share()
+    whole, part = divmod(max(0, int(limit)) * max(0, int(share)), 100)
+    if not part:
+        return whole
+    n = next(_small_handouts)
+    return whole + ((n + 1) * part // 100 - n * part // 100)
+
+
 def next_jobs(limit=8, now=None):
     """Up to ``limit`` jobs for the container, each leased to it for a while with a fresh lease token, oldest of the most urgent first.
-    Nothing while the queue may not be served (``serving``)."""
+    Nothing while the queue may not be served (``serving``).
+
+    Urgent kinds (priority under ``BULK_PRIORITY``: triage, validation planning, an administrator's guidance) go first, but they never take
+    the whole hand-out while bulk work has waited ``BULK_AFTER``: ``_bulk_slots`` of it go to bulk kinds (CVE guidance, template drafts, tag
+    targeting, host reviews), one kind after another in turn, each hand-out starting at the next kind, and any slot the urgent kinds leave
+    empty goes to bulk work too. Strict priority
+    order let a triage queue that never emptied hold every bulk job back for days. A kind whose stage holds its jobs back (``job_admit``) gives
+    its turn to the next. Before both, ``_check_slots`` of the hand-out go to writing checks (detection records and template drafts) that have
+    waited, and while the other stages have spent today's dollars less the unused check writing reserve (``ai_budget.check_reserve``), only
+    check work goes out. The reserved share is at most half, so the urgent kinds always keep at least one slot in four of a hand-out of four."""
+    from django.db.models import Min
     from cveFeed.models import AIJob
     row = provider_row()
     if not serving(row)[0]:
@@ -278,23 +344,67 @@ def next_jobs(limit=8, now=None):
     release_expired(now)
     limit = max(1, min(int(limit or 1), BATCH_MAX))
     seconds = lease_seconds(row)
-    out, size = [], 0
+    taken, size = [], [0]
+
+    def take(job):
+        admitted = _admit(job) if job.attempt == 1 else True
+        if admitted == 'drop':
+            _expire(job, now, 'dropped')
+            return False
+        if not admitted:
+            return False
+        job.status, job.lease, job.lease_until, job.leases = 'leased', secrets.token_hex(12), now + timedelta(seconds=seconds), job.leases + 1
+        job.save(update_fields=['status', 'lease', 'lease_until', 'leases', 'updated_at'])
+        packet = _for_container(job, row)
+        size[0] += len(json.dumps(packet, default=str))
+        taken.append(((job.priority, job.created_at, job.pk), packet))
+        return True
+
+    def full():
+        return len(taken) >= limit or size[0] > BATCH_BYTES
+
+    from cveFeed import ai_budget
+    checks = ai_budget.CHECK_WRITING_KINDS
+    reserve = ai_budget.check_reserve(now, row, waiting=lambda: AIJob.objects.filter(status='queued', kind__in=checks).exists())
     with transaction.atomic():
-        for job in AIJob.objects.select_for_update(skip_locked=True).filter(status='queued').order_by('priority', 'created_at', 'id')[:WINDOW]:
-            if len(out) >= limit or size > BATCH_BYTES:
+        queued = AIJob.objects.select_for_update(skip_locked=True).filter(status='queued').order_by('priority', 'created_at', 'id')
+        if reserve['holding']:
+            # the other stages have spent today's limit less the part of the check writing reserve still unused: only check work goes out
+            queued = queued.filter(kind__in=checks)
+        waiting = AIJob.objects.filter(status='queued', priority__gte=BULK_PRIORITY)
+        if reserve['holding']:
+            waiting = waiting.filter(kind__in=checks)
+        oldest = dict(waiting.order_by().values_list('kind').annotate(oldest=Min('created_at')))
+        lanes = {kind: iter(queued.filter(kind=kind, priority__gte=BULK_PRIORITY)[:BULK_WINDOW]) for kind in sorted(oldest)}
+
+        def take_bulk(slots, kinds):
+            kinds = [k for k in kinds if k in lanes]
+            while slots > 0 and kinds and not full():
+                for kind in list(kinds):  # one job of each bulk kind in turn
+                    if slots <= 0 or full():
+                        break
+                    if next((j for j in lanes[kind] if take(j)), None) is None:
+                        kinds.remove(kind)  # nothing more of this kind can go now
+                        lanes.pop(kind)
+                    else:
+                        slots -= 1
+
+        # each hand-out starts its turn at the next bulk kind: in name order the same one or two kinds took every bulk slot of every hand-out
+        # while a triage backlog filled the rest, and the kinds named later (tag targeting, template drafts) were never served
+        names = sorted(oldest)
+        start = next(_bulk_turns) % len(names) if names else 0
+        by_turn = names[start:] + names[:start]
+        waited = [kind for kind in by_turn if oldest[kind] <= now - BULK_AFTER]
+        # writing checks first: the reserved share of the hand-out (ai_budget.check_share), before the bulk turn and the urgent kinds
+        writing = [kind for kind in waited if kind in checks]
+        take_bulk(_check_slots(limit, reserve['share']) if writing else 0, writing)
+        take_bulk(_bulk_slots(limit) if waited else 0, [kind for kind in waited if kind in lanes])
+        for job in queued.filter(priority__lt=BULK_PRIORITY)[:WINDOW]:
+            if full():
                 break
-            admitted = _admit(job) if job.attempt == 1 else True
-            if admitted == 'drop':
-                _expire(job, now, 'dropped')
-                continue
-            if not admitted:
-                continue
-            job.status, job.lease, job.lease_until, job.leases = 'leased', secrets.token_hex(12), now + timedelta(seconds=seconds), job.leases + 1
-            job.save(update_fields=['status', 'lease', 'lease_until', 'leases', 'updated_at'])
-            packet = _for_container(job, row)
-            size += len(json.dumps(packet, default=str))
-            out.append(packet)
-    return out
+            take(job)
+        take_bulk(limit - len(taken), [kind for kind in by_turn if kind in lanes])  # what the urgent kinds left
+    return [packet for _key, packet in sorted(taken, key=lambda item: item[0])]  # the most urgent first, as before
 
 
 def release_expired(now=None):
@@ -324,6 +434,23 @@ def _count(value, high=10_000_000):
     return value if 0 <= value <= high else None
 
 
+def _finding_kind(job):
+    """The finding kind a triage job asked about (``triage._ask`` puts it in the context), '' for any other job."""
+    kind = (job.context or {}).get('finding_kind') if isinstance(job.context, dict) else ''
+    return kind if isinstance(kind, str) and re.fullmatch(r'[a-z_]{1,16}', kind) else ''
+
+
+# Stages whose answer nobody waits on (a queue works them in the background): sent at the provider's Flex tier, half price, when the provider is
+# OpenAI or an OpenAI-compatible gateway in front of Azure OpenAI. The container asks again at the normal tier when Flex refuses (HTTP 429 or a
+# model without Flex). CVENGINE_AI_FLEX=off sends every stage at the normal tier.
+FLEX_STAGES = frozenset(('finding_triage', 'finding_triage_repair', 'validation_plan', 'cve_detection', 'local_check_suggestion',
+                         'template_generation', 'template_validation'))
+
+
+def flex_on():
+    return os.environ.get('CVENGINE_AI_FLEX', '').strip().lower() not in ('off', '0', 'false', 'no')
+
+
 def _record_calls(job, provider, calls, now):
     """One AIUsage row per call the container made for the job (at most eight): counts and outcome only, never text."""
     from cveFeed.models import AIUsage
@@ -344,6 +471,8 @@ def _record_calls(job, provider, calls, now):
                             stop_reason=stop[:24] if re.fullmatch(r'[a-z_]{1,24}', stop) else '',
                             input_tokens=_count(call.get('input_tokens')), output_tokens=_count(call.get('output_tokens')),
                             cache_read_tokens=_count(call.get('cache_read_tokens')), cache_write_tokens=_count(call.get('cache_write_tokens')),
+                            reasoning_tokens=_count(call.get('reasoning_tokens')), finding_kind=_finding_kind(job),
+                            service_tier=tier if re.fullmatch(r'[a-z_]{1,16}', tier := str(call.get('service_tier') or '')) else '',
                             duration_ms=duration))
     AIUsage.objects.bulk_create(rows)
     return rows
@@ -507,13 +636,55 @@ def waiting(now=None):
         elif oldest and now - oldest > WAITING_AFTER:
             seen = _parsed(status.get('last_seen'))
             if seen is not None and now - seen <= CALLED_RECENTLY:
-                # the container is asking and is handed nothing: the jobs are held back by their own stage (``job_admit``: a daily limit spent, a
-                # review from an earlier day), not left unserved. Said so, and not counted as the container being down.
+                # the container is asking and the jobs still wait: not counted as the container being down. The reason given is the one that
+                # holds (``held_reason``): the provider rate limiting, a stage's daily limit really spent, or work not due yet.
                 why = (f'{count} AI job(s) queued, the oldest for {minutes} minutes: the reviewer container is taking work (last call: '
-                       f"{status.get('last_seen')}), and these are held back by their stage (a daily AI limit reached, or work not due yet)")
+                       f"{status.get('last_seen')}), and {held_reason(now)}")
+            elif seen is None:
+                # never heard from: say so, rather than a number of minutes that is really the age of the oldest job
+                ok, why = False, 'the reviewer container has never asked this server for work since it was set up'
             else:
-                ok, why = False, f"the reviewer container has not taken work for {minutes} minutes (last call: {status.get('last_seen') or 'never'})"
-    return {'queued': count, 'oldest_minutes': minutes, 'serving': ok, 'why': why, 'waiting_for_reviewer': bool(count and not ok)}
+                silent = int(max(0, (now - seen).total_seconds()) // 60)
+                ok, why = False, (f"the reviewer container last asked for work {silent} minute{'s' if silent != 1 else ''} ago "
+                                  f"({seen.strftime('%Y-%m-%d %H:%M')} UTC) and has not asked since")
+    # held by the AI money limit (``ai_budget``): the container is fine and the strip already says the limit, when it resumes and the spend, once.
+    # Not reported again as waiting for the container (that repeated the budget sentence inside a second notice).
+    budget = False
+    if not ok:
+        from cveFeed import ai_budget
+        budget = bool(why) and why == ai_budget.blocked()[1]
+    return {'queued': count, 'oldest_minutes': minutes, 'serving': ok, 'why': why, 'held_by_budget': budget,
+            'waiting_for_reviewer': bool(count and not ok and not budget)}
+
+
+RATE_LIMIT_WINDOW = timedelta(minutes=15)
+
+
+def held_reason(now=None):
+    """Why queued AI jobs wait while the reviewer container is taking work, in words for the reason that holds now: the provider refused calls with
+    a rate limit lately (the container waits as the provider asks and the refused jobs are asked again), a stage's daily limit is really used up (the
+    host review is the stage whose limit holds queued jobs back), or neither, and the jobs are simply not due yet."""
+    from cveFeed.models import AIJob, AIUsage
+    now = now or timezone.now()
+    limited = AIUsage.objects.filter(started_at__gte=now - RATE_LIMIT_WINDOW, status='failed', error_category='provider_rate_limit').count()
+    reasons = []
+    if limited:
+        reasons.append(f"the AI provider refused {limited} call{'s' if limited != 1 else ''} with a rate limit in the last 15 minutes, so the "
+                       f"reviewer container waits as the provider asks and the refused jobs are asked again")
+    from cveFeed import host_review
+    ok, why = host_review.available(now)
+    if not ok and 'limit' in why:
+        held = AIJob.objects.filter(status='queued', kind='host_review').count()
+        if held:
+            reasons.append(f"{held} host review{'s' if held != 1 else ''} wait{'' if held != 1 else 's'} for tomorrow because "
+                           f"{why}")
+    backlog = AIJob.objects.filter(status='queued', created_at__lt=now - WAITING_AFTER).count()
+    if backlog > BATCH_MAX:  # more than one hand-out has waited: a backlog the container works through, not jobs a stage holds back
+        reasons.append(f"{backlog:,} of them wait their turn: the container answers the most urgent kinds first and keeps one slot in "
+                       f"{BULK_SHARE} of every hand-out for bulk work such as CVE guidance")
+    if not reasons:
+        return 'these are held back by their stage until they are due (a retry waiting for its time)'
+    return '; '.join(reasons)
 
 
 def _parsed(value):
@@ -536,8 +707,9 @@ def waiting_message(state=None):
     state = state or waiting()
     if not state['waiting_for_reviewer']:
         return ''
-    return (f"AI is waiting for the reviewer container: {state['queued']} AI job(s) queued, the oldest for {state['oldest_minutes']} "
-            f"minute(s), because {state['why']}.")
+    queued, minutes = state['queued'], state['oldest_minutes']
+    return (f"AI is waiting for the reviewer container: {queued:,} AI job{'s' if queued != 1 else ''} queued, the oldest for {minutes} "
+            f"minute{'s' if minutes != 1 else ''}, because {str(state['why']).rstrip('. ')}.")
 
 
 def digest(text_value):

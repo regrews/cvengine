@@ -154,6 +154,15 @@ def _nuclei_in_force(cfg):
         return ''
 
 
+def _name_mappings():
+    """The product name mappings written by AI (``cveFeed.alias_author.settings_summary``); None when the table cannot be read."""
+    from cveFeed import alias_author
+    try:
+        return alias_author.settings_summary()
+    except Exception:  # noqa: BLE001 - the page still loads
+        return None
+
+
 def _bulk_and_budget(cfg):
     """The bulk model and the AI money budget as the AI section shows them: what is saved, what is in force and where it comes from, and the
     spend of this month and today (``cveFeed.ai_budget.state``)."""
@@ -169,7 +178,7 @@ def _bulk_and_budget(cfg):
             'main_stages': sorted(stage for stage, kind in ai_routing.STAGE_MODEL.items() if kind == ai_routing.MAIN),
             'monthly_budget_usd': str(cfg.monthly_budget_usd) if cfg.monthly_budget_usd is not None else None,
             'daily_budget_usd': str(cfg.daily_budget_usd) if cfg.daily_budget_usd is not None else None,
-            'budget': budget}
+            'check_writing_share': cfg.check_writing_share, 'budget': budget}
 
 
 def _budget_value(data, key):
@@ -193,7 +202,8 @@ def ai_get(request):
            'has_key': bool(cfg.api_key), 'auto_fire': cfg.auto_fire,
            'auto_fire_max_scans': cfg.auto_fire_max_scans, 'plan_daily_total': cfg.plan_daily_total,
            'plan_daily_per_project': cfg.plan_daily_per_project, 'cve_guidance_daily': cfg.cve_guidance_daily,
-           'cve_guidance': _guidance_progress(), 'default_models': DEFAULT_MODELS, 'nuclei_model': cfg.nuclei_model,
+           'alias_names_per_day': cfg.alias_names_per_day,
+           'cve_guidance': _guidance_progress(), 'name_mappings': _name_mappings(), 'default_models': DEFAULT_MODELS, 'nuclei_model': cfg.nuclei_model,
            'nuclei_model_in_force': _nuclei_in_force(cfg),
            'providers': [p for p, _ in AIProviderSettings.PROVIDER_CHOICES]}
     out.update(_bulk_and_budget(cfg))
@@ -303,7 +313,7 @@ def ai_put(request):
             cfg.auto_fire_max_scans = max(1, min(int(data['auto_fire_max_scans']), 5000))
         except (TypeError, ValueError):
             raise SettingsError(400, 'auto_fire_max_scans must be a number')
-    old_bulk = (cfg.bulk_model, cfg.use_bulk_model, cfg.monthly_budget_usd, cfg.daily_budget_usd)
+    old_bulk = (cfg.bulk_model, cfg.use_bulk_model, cfg.monthly_budget_usd, cfg.daily_budget_usd, cfg.check_writing_share)
     if 'bulk_model' in data:
         raw = '' if data['bulk_model'] is None else data['bulk_model']
         if not isinstance(raw, str) or (raw.strip() and not MODEL_NAME.match(raw.strip())):
@@ -316,6 +326,22 @@ def ai_put(request):
     for key in ('monthly_budget_usd', 'daily_budget_usd'):
         if key in data:
             setattr(cfg, key, _budget_value(data, key))
+    if 'check_writing_share' in data:
+        from cveFeed import ai_budget
+        raw = data['check_writing_share']
+        share = ai_budget.clean_share(raw)
+        if share is None and not (raw is None or (isinstance(raw, str) and not raw.strip())):
+            raise SettingsError(400, f'check_writing_share must be a whole percent from 0 to {ai_budget.CHECK_SHARE_MAX}, or empty for the default')
+        cfg.check_writing_share = share
+    if 'alias_names_per_day' in data:
+        from cveFeed import alias_author
+        try:
+            value = int(data['alias_names_per_day'])
+        except (TypeError, ValueError):
+            raise SettingsError(400, 'alias_names_per_day must be a number')
+        if not 0 <= value <= alias_author.DAILY_MAX:
+            raise SettingsError(400, f'alias_names_per_day must be between 0 and {alias_author.DAILY_MAX}')
+        cfg.alias_names_per_day = value
     for key in ('plan_daily_total', 'plan_daily_per_project', 'cve_guidance_daily'):
         if key in data:
             try:
@@ -331,13 +357,14 @@ def ai_put(request):
     connection = [label for label, was, now in (('provider', old_connection[0], cfg.provider), ('model', old_connection[1], cfg.model),
                   ('base_url', old_connection[2], cfg.base_url), ('api_key', old_connection[3], cfg.api_key)) if was != now]
     nuclei = ['nuclei_model'] if cfg.nuclei_model != old_nuclei else []
-    new_bulk = (cfg.bulk_model, cfg.use_bulk_model, cfg.monthly_budget_usd, cfg.daily_budget_usd)
+    new_bulk = (cfg.bulk_model, cfg.use_bulk_model, cfg.monthly_budget_usd, cfg.daily_budget_usd, cfg.check_writing_share)
     if new_bulk != old_bulk:
         from cveFeed import ai_budget
         ai_budget.clear_cache()
         audit(request.user, 'ai.budget', cfg.provider, bulk_model=cfg.bulk_model or 'default', use_bulk_model=cfg.use_bulk_model,
               monthly_budget_usd=str(cfg.monthly_budget_usd) if cfg.monthly_budget_usd is not None else 'none',
-              daily_budget_usd=str(cfg.daily_budget_usd) if cfg.daily_budget_usd is not None else 'none')
+              daily_budget_usd=str(cfg.daily_budget_usd) if cfg.daily_budget_usd is not None else 'none',
+              check_writing_share=cfg.check_writing_share if cfg.check_writing_share is not None else 'default')
     if nuclei:
         audit(request.user, 'ai.nuclei_model', cfg.provider, changed=nuclei, nuclei_model=cfg.nuclei_model or 'default')  # a model name, never a key
     if changed or connection:  # names of what changed, and the new value of a setting that is a number or a word; never a key or an address
@@ -664,7 +691,10 @@ def ai_usage_get(request):
     cost = request.GET.get('cost', '1')
     if cost not in ('0', '1'):
         raise SettingsError(400, 'cost must be 0 or 1')
-    return snapshot(int(days), with_cost=cost == '1')  # ?cost=0 (the usage page): without cost_by_stage_day, which the page does not show
+    out = snapshot(int(days), with_cost=cost == '1')  # ?cost=0 (the usage page): without cost_by_stage_day, which the page does not show
+    from cveFeed import pipeline_health
+    out['pipeline'] = pipeline_health.summary()  # the AI pipeline panel: one cached summary (two minutes), shared with the system status
+    return out
 
 
 def ai_usage_rate_put(request):
@@ -740,6 +770,50 @@ def _check_hook_url(name, url):
     reason = hook_refusal(url)
     if reason:
         raise SettingsError(400, f'{name} {reason}. A webhook must be a public http or https address.')
+
+
+# --- cve.now -------------------------------------------------------------------------
+
+def _cve_now_payload(cfg=None):
+    """What the Settings page shows of the cve.now key: whether one is in force, where it comes from, and the reach it gives. Never the key."""
+    from cveFeed import cve_now
+    from cveFeed.models import CveNowSettings
+    cfg = cfg or CveNowSettings.current()
+    environment = cve_now.environment_key()
+    if environment:
+        source, key_set = 'environment', True
+    else:
+        source, key_set = ('saved' if cfg.api_key else 'none'), bool(cfg.api_key)
+    if source == 'environment':
+        status = 'A key is set in the environment (CVENGINE_CVE_NOW_API_KEY), so the feed reaches back 90 days. A key saved here is not used.'
+    elif source == 'saved':
+        status = 'A key is saved here, so the feed reaches back 90 days.'
+    else:
+        status = 'No key: the feed reaches back 3 days. Without a key, a change older than 3 days is not read.'
+    return {'key_set': key_set, 'source': source, 'reach_days': 90 if key_set else 3, 'status': status,
+            'updated_at': cfg.updated_at.isoformat() if cfg.pk and cfg.updated_at else None}
+
+
+def cve_now_get(request):
+    return _cve_now_payload()
+
+
+def cve_now_put(request):
+    from cveFeed.admin_api import audit
+    from cveFeed.models import CveNowSettings
+    data = _body(request)
+    cfg = CveNowSettings.current()
+    if data.get('clear'):
+        value = ''
+    else:
+        value = _text(data, 'api_key', cfg.api_key, secret=True, max_len=200)
+    if value and (len(value) < 8 or any(ch.isspace() for ch in value)):
+        raise SettingsError(400, 'a cve.now key is one line with no spaces: copy the whole key from cve.now (Settings, API keys)')
+    cfg.api_key = value
+    cfg.updated_by = request.user
+    cfg.save()
+    audit(request.user, 'cve_now.key', 'cve.now', key_set=bool(value))  # the key itself is never written to the audit log
+    return _cve_now_payload(cfg)
 
 
 # --- email -------------------------------------------------------------------------
@@ -892,7 +966,7 @@ def report_put(request):
     for key in ('primary_color', 'secondary_color'):
         if key in data:
             if not re.fullmatch(r'#[0-9a-fA-F]{6}', str(data[key])):
-                raise SettingsError(400, 'colours look like #FFB74D')
+                raise SettingsError(400, 'colors look like #FFB74D')
             setattr(row, key, data[key])
     for name, field in REPORT_FLAGS.items():
         if name in data:
@@ -1288,12 +1362,13 @@ MODEL_NAME = re.compile(r'^[A-Za-z0-9._:/@+-]{0,100}$')
 
 def reviewer_get(request):
     from agentapi import builtin_reviewer
-    from cveFeed import ai_jobs, host_review, reviewer
+    from cveFeed import ai_jobs, host_review, review_policy, reviewer
     from dashboard.models import Project
     row, provider = reviewer.settings_row(), reviewer.provider_row()
     out = {'enabled': row.enabled, 'env_enabled': reviewer.env_enabled(), 'review_model': row.review_model, 'ops_model': row.ops_model,
            'auto_close': row.auto_close, 'review_daily_max': row.review_daily_max, 'ops_hours': reviewer.ops_hours(row),
            'template_validation_enabled': row.template_validation_enabled,
+           'review_policy': row.review_policy, 'review_policy_hash': review_policy.text_hash(row.review_policy), 'review_policy_max': ai_prompts.POLICY_MAX,
            'host_review_enabled': row.host_review_enabled, 'host_review_auto_close': row.host_review_auto_close, 'host_review_daily_max': row.host_review_daily_max,
            'host_review_auto_per_project_day': row.host_review_auto_per_project_day, 'host_reviews_today': host_review.reviews_today(),
            'host_review_projects': [{'slug': p.slug, 'name': p.name, 'mode': mode} for p, mode in host_review.modes_of(Project.objects.order_by('name')[:500])],
@@ -1355,6 +1430,19 @@ def reviewer_put(request):
             raise SettingsError(403, 'AI-written checks are validated with AI calls the provider bills, and then run on hosts: only a person switches that on, in Settings in the web interface')
         row.template_validation_enabled = data['template_validation_enabled']
         fields.append('template_validation_enabled')
+    if 'review_policy' in data:  # the server's review policy (issue 1159): a person writes it; an agent is refused, whatever the text
+        if via_agent:
+            raise SettingsError(403, 'the AI review policy is written by a person, in Settings > AI reviewer in the web interface; an agent may not change it')
+        from cveFeed import review_policy
+        try:
+            text = review_policy.validate(data['review_policy'])
+        except ValueError as exc:
+            raise SettingsError(400, str(exc)) from exc
+        if via_agent and text != row.review_policy:
+            raise SettingsError(403, 'the AI review policy is written by a person, in Settings > AI reviewer in the web interface; an agent may not change it')
+        previous = review_policy.text_hash(row.review_policy)
+        row.review_policy = text
+        fields.append('review_policy')
     if 'host_review_auto_close' in data:
         if not isinstance(data['host_review_auto_close'], bool):
             raise SettingsError(400, 'host_review_auto_close must be true or false')
@@ -1401,7 +1489,11 @@ def reviewer_put(request):
             row.updated_by = request.user
         row.save(update_fields=fields + (['updated_by'] if by_person else []) + ['updated_at'])
         from cveFeed.admin_api import audit
-        audit(request.user, 'settings.reviewer', 'AI reviewer settings', fields=fields)
+        audit(request.user, 'settings.reviewer', 'AI reviewer settings', fields=[f for f in fields if f != 'review_policy'])
+        if 'review_policy' in fields:  # the new text's hash, never the text: the record says which policy a verdict was reached under
+            from cveFeed import review_policy
+            audit(request.user, 'settings.review_policy', 'server review policy', layer='server', policy_hash=review_policy.text_hash(row.review_policy),
+                  previous_hash=previous, length=len(row.review_policy))
     return reviewer_get(request)
 
 
@@ -1459,7 +1551,10 @@ def client_address_recheck(request):
 
 def alert_dismiss(request, alert_id):
     from cveFeed import reviewer
-    if not reviewer.dismiss_alert(int(alert_id), request.user):
+    done = reviewer.dismiss_alert(int(alert_id), request.user)
+    if done == 'live':
+        raise SettingsError(409, 'This notice cannot be dismissed: it states a live fact and ' + reviewer.LIVE_FACT_NOTE[0].lower() + reviewer.LIVE_FACT_NOTE[1:])
+    if not done:
         raise SettingsError(404, 'no such open alert')
     return {'ok': True}
 
@@ -1501,6 +1596,7 @@ ROUTES = [
     ('GET', r'notifications', lambda r, **k: notifications_get(r)),
     ('PUT', r'notifications', lambda r, **k: notifications_put(r)),
     ('GET', r'email', lambda r, **k: email_get(r)), ('PUT', r'email', lambda r, **k: email_put(r)),
+    ('GET', r'cve-now', lambda r, **k: cve_now_get(r)), ('PUT', r'cve-now', lambda r, **k: cve_now_put(r)),
     ('POST', r'email/test', lambda r, **k: email_test(r)),
     ('GET', r'proxy', lambda r, **k: proxy_get(r)), ('PUT', r'proxy', lambda r, **k: proxy_put(r)),
     ('GET', r'reports', lambda r, **k: report_get(r)), ('PUT', r'reports', lambda r, **k: report_put(r)),

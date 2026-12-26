@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import {AI_RECENT_MS, aiBadge, allHostsText, changesHref, foldedTitle, hostsHref, hostsLinkHref, impactPanel, kpiHref, pillClass, readLink, rowHref, seeHostsHref, seeHostsText, sparkLabel, sparkPoints, toneClass} from '../static/cve/overview-logic.js';
+import {AI_RECENT_MS, aiBadge, allHostsText, changesHref, hostsHref, hostsLinkHref, impactPanel, kpiHref, pillClass, pqCounts, pqDocsHref, pqMore, pqPageHref, pqWhere, readLink, rowHref, seeHostsHref, seeHostsText, sparkLabel, sparkPoints, toneClass} from '../static/cve/overview-logic.js';
 
 test('a sparkline puts the lowest value at the bottom and the newest at the right', () => {
   const pts = sparkPoints([1, 2, 3]).split(' ').map((p) => p.split(',').map(Number));
@@ -61,10 +61,10 @@ test('the second link is the Zero Wire briefing only when it is on radar.cloudfl
 });
 
 test('the impact panel names the hosts, splits them by project in the all-projects view and drops what is zero', () => {
-  const g = {matched: 3, confirmed: 0, product_only: 4, product: 'PHP', by_project: {matched: [{project: 'Marino Management', n: 3}], product_only: [{project: 'Marino Management', n: 2}, {project: 'Trifident', n: 2}, {project: 'Empty', n: 0}]}};
+  const g = {matched: 3, confirmed: 0, product_only: 4, product: 'PHP', by_project: {matched: [{project: 'Globex Corporation', n: 3}], product_only: [{project: 'Globex Corporation', n: 2}, {project: 'Stark', n: 2}, {project: 'Empty', n: 0}]}};
   const p = impactPanel(g);
-  assert.deepEqual([p.matched.big, p.matched.text, p.matched.href], ['3 hosts', 'match by version, all in Marino Management', '']);
-  assert.deepEqual([p.unknown.big, p.unknown.text], ['+4 hosts', 'run PHP, version unknown (2 Marino Management, 2 Trifident)']);
+  assert.deepEqual([p.matched.big, p.matched.text, p.matched.href], ['3 hosts', 'match by version, all in Globex Corporation', '']);
+  assert.deepEqual([p.unknown.big, p.unknown.text], ['+4 hosts', 'run PHP, version unknown (2 Globex Corporation, 2 Stark)']);
   const one = impactPanel({matched: 1, confirmed: 1, product_only: 0, product: 'PHP', by_project: null});
   assert.deepEqual([one.matched.big, one.matched.text, one.matched.parts, one.unknown], ['1 host', 'matches by version, 1 confirmed by a check', ['matches by version', ', 1 confirmed by a check'], null]);
   const unknown = impactPanel({matched: 0, product_only: 1, product: '', by_project: null}).unknown;
@@ -75,20 +75,20 @@ test('the impact panel names the hosts, splits them by project in the all-projec
 const LINK = (names) => `/cve/acme/hosts/?names=${names}&label=PHP%3A%20two%20flaws`;
 const linked = {
   matched: 2, confirmed: 0, product_only: 2, product: 'PHP', hosts_query: 'tech:"PHP"',
-  links: {matched: {href: '/cve/oceanx/hosts/?names=a.example%2Cb.example&label=x', n: 2, exact: true}, product_only: {href: '/cve/_all/hosts/?names=dalio%2Fc.example%2Cmarino%2Fd.example', n: 2, exact: true}},
+  links: {matched: {href: '/cve/hooli/hosts/?names=a.example%2Cb.example&label=x', n: 2, exact: true}, product_only: {href: '/cve/_all/hosts/?names=acme%2Fc.example%2Cglobex%2Fd.example', n: 2, exact: true}},
   by_project: {
-    matched: [{project: 'OceanX', n: 2, slug: 'oceanx', href: '/cve/oceanx/hosts/?names=a.example%2Cb.example&label=x'}],
-    product_only: [{project: 'DalioPhilantropies', n: 1, slug: 'dalio', href: LINK('c.example')}, {project: 'MarinoMgmt', n: 1, slug: 'marino', href: 'javascript:alert(1)'}],
+    matched: [{project: 'Hooli', n: 2, slug: 'hooli', href: '/cve/hooli/hosts/?names=a.example%2Cb.example&label=x'}],
+    product_only: [{project: 'AcmeFoundation', n: 1, slug: 'acme', href: LINK('c.example')}, {project: 'GlobexCorp', n: 1, slug: 'globex', href: 'javascript:alert(1)'}],
   },
 };
 
 test('each count and each project share of it links to exactly those hosts', () => {
   const p = impactPanel(linked);
-  assert.equal(p.matched.href, '/cve/oceanx/hosts/?names=a.example%2Cb.example&label=x');
-  assert.equal(p.unknown.href, '/cve/_all/hosts/?names=dalio%2Fc.example%2Cmarino%2Fd.example');
-  assert.deepEqual(p.matched.parts, ['match by version', ', ', {text: 'all in OceanX', href: '/cve/oceanx/hosts/?names=a.example%2Cb.example&label=x'}]);
-  assert.deepEqual(p.unknown.parts, ['run PHP, version unknown', ' (', {text: '1 DalioPhilantropies', href: LINK('c.example')}, ', ', {text: '1 MarinoMgmt', href: ''}, ')']);
-  assert.equal(p.unknown.text, 'run PHP, version unknown (1 DalioPhilantropies, 1 MarinoMgmt)');
+  assert.equal(p.matched.href, '/cve/hooli/hosts/?names=a.example%2Cb.example&label=x');
+  assert.equal(p.unknown.href, '/cve/_all/hosts/?names=acme%2Fc.example%2Cglobex%2Fd.example');
+  assert.deepEqual(p.matched.parts, ['match by version', ', ', {text: 'all in Hooli', href: '/cve/hooli/hosts/?names=a.example%2Cb.example&label=x'}]);
+  assert.deepEqual(p.unknown.parts, ['run PHP, version unknown', ' (', {text: '1 AcmeFoundation', href: LINK('c.example')}, ', ', {text: '1 GlobexCorp', href: ''}, ')']);
+  assert.equal(p.unknown.text, 'run PHP, version unknown (1 AcmeFoundation, 1 GlobexCorp)');
 });
 
 test('"See the N hosts" opens the same hosts as the big number: matched first, else the version-unknown ones, else the old search', () => {
@@ -110,8 +110,6 @@ test('a count link may only open a Hosts page of this site with an encoded query
 });
 
 test('the small words', () => {
-  assert.equal(foldedTitle(6), '6 more checked: none of your hosts run them');
-  assert.equal(foldedTitle(1), '1 more checked: none of your hosts run it');
   assert.equal(allHostsText(693), 'All 693 hosts that need you →');
   assert.equal(allHostsText(1), 'All 1 host that needs you →');
   assert.equal(allHostsText(1345), 'All 1,345 hosts that need you →');
@@ -156,4 +154,26 @@ test('the dashboard never ships the AI badge as working: it starts idle and is s
   const js = await readFile(new URL('../static/cve/dashboard.js', import.meta.url), 'utf8');
   assert.doesNotMatch(js, /\$\("ai-live"\)\.className = ok/);
   assert.match(js, /aiBadge\(/);
+});
+
+test('the post-quantum count line has every state, best first, and adds up to the total', () => {
+  const c = pqCounts({counts: {ready: 2, supported: 1, classical: 5, broken: 1, not_measured: 3}, labels: {ready: 'Post-quantum ready'}});
+  assert.deepEqual(c.rows.map((r) => r.state), ['ready', 'supported', 'classical', 'broken', 'not_measured']);
+  assert.equal(c.total, 12);
+  assert.equal(c.rows[0].label, 'Post-quantum ready');
+  assert.equal(c.rows[4].label, 'Not measured');  // never the raw code, even when the server sent no label
+  assert.deepEqual(pqCounts(null).rows.map((r) => r.n), [0, 0, 0, 0, 0]);
+});
+
+test('the post-quantum row links only to a project pane, the Crypto readiness page by state and the one docs page', () => {
+  assert.equal(pqPageHref('/cve/acme/crypto/?state=classical'), '/cve/acme/crypto/?state=classical');
+  assert.equal(pqPageHref('/cve/_all/crypto/'), '/cve/_all/crypto/');
+  assert.equal(pqPageHref('/cve/acme/crypto/?state=x"onload'), '');
+  assert.equal(pqPageHref('https://evil.example/cve/acme/crypto/'), '');
+  assert.equal(pqDocsHref('https://github.com/hevnsnt/CVEngine/blob/HEAD/docs/CRYPTO-READINESS.md'), 'https://github.com/hevnsnt/CVEngine/blob/HEAD/docs/CRYPTO-READINESS.md');
+  assert.equal(pqDocsHref('javascript:alert(1)'), '');
+  assert.equal(rowHref('/cve/acme/vulns/#hygiene-12'), '/cve/acme/vulns/#hygiene-12');
+  assert.equal(pqWhere({port: 443, service: 'TLS'}), 'port 443, TLS');
+  assert.equal(pqMore(1), 'and 1 more host on the Crypto readiness page');
+  assert.equal(pqMore(12), 'and 12 more hosts on the Crypto readiness page');
 });

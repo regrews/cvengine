@@ -35,12 +35,12 @@ VIEWS = {
 	'cveFeed.welcome.dispatch': 'csrf', 'cveFeed.views.account_page': 'get', 'cveFeed.views.about_page': 'get', 'cveFeed.views.ai_data_page': 'get',
 	'cveFeed.views.mcp_page': 'get', 'cveFeed.views.how_page': 'get', 'cveFeed.views.admin_page': 'get', 'cveFeed.account_api.dispatch': 'csrf',
 	'cveFeed.admin_api.dispatch': 'csrf', 'cveFeed.views.bounty_page': 'get', 'cveFeed.bounty_api.dispatch': 'csrf', 'cveFeed.views.settings_page': 'get',
-	'cveFeed.settings_api.dispatch': 'csrf', 'cveFeed.views.agents_page': 'get', 'cveFeed.views.scanners_page': 'get', 'cveFeed.views.reports_page': 'get',
+	'cveFeed.settings_api.dispatch': 'csrf', 'cveFeed.views.wp_token_nudge_post': 'csrf', 'cveFeed.views.agents_page': 'get', 'cveFeed.views.scanners_page': 'get', 'cveFeed.views.reports_page': 'get',
 	'cveFeed.views.sentinels_page': 'get', 'cveFeed.views.onboarding': 'get', 'cveFeed.views.cve_explorer_page': 'get', 'cveFeed.views.scan_page': 'get',
 	'cveFeed.views.host_screenshot': 'get', 'cveFeed.views.host_rdp_screenshot': 'get', 'cveFeed.views.project_page': 'get',
 	'cveFeed.views.api_feed': 'get', 'cveFeed.views.api_cves': 'get', 'cveFeed.views.api_cve_detail': 'get', 'cveFeed.views.api_alive': 'get',
 	'cveFeed.views.api_stats': 'get', 'cveFeed.views.api_overview': 'get', 'cveFeed.views.api_internal': 'get', 'cveFeed.views.api_scanner': 'get', 'cveFeed.views.api_graph': 'get',
-	'cveFeed.views.api_graph_live': 'get', 'cveFeed.views.api_node': 'get', 'cveFeed.views.api_activity': 'get', 'cveFeed.views.api_discovery': 'get',
+	'cveFeed.views.api_graph_live': 'get', 'cveFeed.views.api_soc_top': 'get', 'cveFeed.views.api_node': 'get', 'cveFeed.views.api_activity': 'get', 'cveFeed.views.api_discovery': 'get',
 	'cveFeed.views.api_detect': 'csrf', 'cveFeed.views.api_onboarding_save': 'csrf',
 	'startScan.views.create_report': 'get', 'startScan.views.export_subdomains': 'get', 'startScan.views.export_endpoints': 'get',
 	'startScan.views.export_urls': 'get',
@@ -57,7 +57,7 @@ VIEWS = {
 # the views of the URL configuration that take a POST (or PUT, PATCH, DELETE), each with a path to send it to
 FORM_POSTS = (
 	'/logout/', '/login/', '/mfa/verify/', '/mfa/setup/', '/mfa/disable/', '/mfa/remind-later/', '/invite/x/', '/cve/api/setup/detect',
-	'/cve/api/setup/save', '/admin/auth/user/add/', '/mcp/',
+	'/cve/api/setup/save', '/admin/auth/user/add/', '/mcp/', '/cve/nudges/wordpress-token/',
 )
 
 

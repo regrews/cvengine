@@ -274,7 +274,7 @@ def _sync_cve_now(max_new, catch_up_after, max_scan, refresh_max, changes_max):
     from cveFeed import activity, feed_health
     from cveFeed.threat import FIRE, SMOKE
     from django.utils import timezone
-    client = CVENowClient()
+    client = CVENowClient(api_key=cve_now.configured_key())
     reading = activity.log('feed', 'Reading the cve.now feed', status='running')
     new_entries = []
     seen = created = skipped = failed = 0
@@ -368,7 +368,7 @@ def import_inventory_cve_history(reads=None):
     """Read the older CVEs of the products the inventory runs that the catalog lacks (cveFeed.catalog_import), then match them against the
     inventory, whatever their tier. Bounded per run; a product already read is not asked again for a week."""
     from cveFeed import activity, catalog_import, feed_health
-    client = CVENowClient()
+    client = CVENowClient(api_key=cve_now.configured_key())
     try:
         out = catalog_import.run(client, reads=reads)
     except Exception as exc:  # noqa: BLE001
@@ -409,6 +409,27 @@ def _rewrite(client, cve_id, old, signals, first_seen=None):
     return obj, changed
 
 
+_KEY_REFUSAL_WORDS = {'invalid_api_key': 'invalid', 'key_revoked': 'revoked', 'key_expired': 'expired'}
+
+
+def _record_reach(client, now, restart_from):
+    """The feed health rows of the reach. ``cve_now_key`` says in plain words whether a key is set (90 day reach), not set (3 day
+    reach), or refused (cve.now answered 401: this run read without one, and the key has to be replaced). ``cve_now_reach`` is a note,
+    not a failure: the position was restarted at the oldest time the reach allows, and changes older than that were not read."""
+    from cveFeed import feed_health
+    days = 90 if client.api_key else 3
+    if client.key_refused:
+        word = _KEY_REFUSAL_WORDS.get(client.key_refused, 'not accepted')
+        feed_health.record('cve_now_key', False, error=f'cve.now refused the API key ({word}): this run read without a key, with a 3 day '
+                           'reach. Replace the key in Settings or remove it.', detail='no key (3 day reach)')
+    elif client.api_key:
+        feed_health.record('cve_now_key', True, detail=f'key set ({days} day reach)')
+    else:
+        feed_health.record('cve_now_key', True, detail=f'no key ({days} day reach)')
+    if restart_from is not None:
+        feed_health.record('cve_now_reach', True, detail=f'Restarted from {feed_health.when(restart_from)}: older than the {days} day reach')
+
+
 def _apply_changes(client, now, max_reads, new_entries, signals):
     """Apply cve.now's delta listing since the stored position (see ``sync_cve_now_feed``). Returns the counts."""
     from datetime import timedelta
@@ -419,16 +440,34 @@ def _apply_changes(client, now, max_reads, new_entries, signals):
     state, _ = IntelSource.objects.get_or_create(name=feed_health.PREFIX + 'cve_now_changes')
     since_text = state.last_modified or ''
     since = _parse_feed_time(since_text)
-    if since is None or since < now - cve_now.SINCE_REACH:
-        # never read, or the position fell past what since reaches (7 days without a key): start a few hours back; the targeted refresh and
-        # the coverage walk cover what lies between
-        out['restarted'] = since is not None
-        since = now - timedelta(seconds=CHANGES_FIRST)
+    reach = client.reach()
+    restart_from = None
+    if since is None:
+        since = now - timedelta(seconds=CHANGES_FIRST)  # never read: start a few hours back
+        since_text, state.etag = '', ''
+    elif since < now - reach:
+        # the position fell past what since reaches (3 days without a key, 90 with one): restart at the oldest time it still reaches, in this
+        # run, not after a failed one. What lies before it is not readable: the coverage walk reads the entries published in the gap (their
+        # archive days) and the targeted refresh the open ones; a change to an older entry is not, without a key
+        out['restarted'] = True
+        restart_from = since = now - reach
         since_text, state.etag = '', ''
     position, etag, cursor, pages, stop, error = since_text or since, state.etag or None, None, 0, False, ''
+    restarts = 0
     try:
         while not stop:
-            page = client.changes(since_text or since, cursor=cursor, etag=etag if cursor is None else None)
+            try:
+                page = client.changes(since_text or since, cursor=cursor, etag=etag if cursor is None else None)
+            except cve_now.SinceTooOld as exc:
+                # cve.now answered its oldest accepted time (the reach it actually has): restart there now, so this run reads and succeeds
+                if restarts or exc.max_since is None:
+                    raise
+                restarts += 1
+                restart_from = exc.max_since
+                since = min(now, exc.max_since + cve_now.SINCE_RESTART_MARGIN)
+                since_text, cursor, etag, position = '', None, None, since
+                out['restarted'] = True
+                continue
             if page['not_modified']:
                 out['complete'] = True
                 break
@@ -494,6 +533,7 @@ def _apply_changes(client, now, max_reads, new_entries, signals):
         etag = ''  # an answer cut short is not what the next read will ask for
     IntelSource.objects.filter(pk=state.pk).update(etag=(etag or '')[:200])
     feed_health.record('cve_now_changes', not error, error, detail=moved)
+    _record_reach(client, now, restart_from)
     out['position'] = moved
     if out['dead'] or out['changed']:
         close_rejected()  # a withdrawn, merged or rejected CVE stops being a finding now, not at the next scan
@@ -626,7 +666,7 @@ def backfill_cve_now_feed(days=None, max_new=400, max_scan=6000, ids=None, techs
         max_scan = feed_watermark.scan_budget(cutoff, now, max_scan)
         if now - cutoff > timedelta(days=2):
             max_new = max(max_new, GAP_MAX_NEW)
-    client = CVENowClient()
+    client = CVENowClient(api_key=cve_now.configured_key())
     result = {'status': 'ok', 'listed': 0, 'wanted': 0, 'created': 0, 'failed': 0, 'blocked': False, 'invalid': []}
     wanted, first_seen = [], {}
     # how the walk ended: it read back to the floor or to the end of the listing ("reached"), or stopped at a cap with entries left
@@ -795,7 +835,9 @@ def _record_backfill(row, result):
         return
     from cveFeed import feed_health
     ok = result['status'] == 'ok'
-    feed_health.record('cve_now_backfill', ok, '' if ok else (result.get('window') or result['status']))
+    # the walk's progress, for the new server's loading notice (feed_health.first_load): the entries it still found missing and how many it read
+    progress = f"left {max(0, int(result.get('wanted') or 0) - int(result.get('created') or 0))} read {int(result.get('created') or 0)}" if ok else None
+    feed_health.record('cve_now_backfill', ok, '' if ok else (result.get('window') or result['status']), detail=progress)
 
 
 @app.task(name='sync_bounty_catalogue', bind=False, queue='cve_feed_queue')
@@ -817,7 +859,7 @@ def sync_bounty_catalogue(platforms=None, force=False):
     if not force and not BountySource.objects.filter(last_changed__isnull=False).exists():
         return {'status': 'not loaded yet'}
     cache.set(CATALOGUE_RUNNING, timezone.now().isoformat(), 1800)
-    entry = activity.log('feed', 'Loading the bug bounty program catalogue (bounty-targets-data)', status='running') if force else None
+    entry = activity.log('feed', 'Loading the bug bounty program catalog (bounty-targets-data)', status='running') if force else None
     try:
         results = bounty_data.sync_all(platforms)
     finally:
@@ -826,7 +868,7 @@ def sync_bounty_catalogue(platforms=None, force=False):
     failed = [r for r in results if r.get('status') == 'error']
     summary = ', '.join(f"{r['platform']} {r.get('programs', 0)}" if r.get('status') == 'updated' else f"{r['platform']} {r['status']}"
                         for r in results)
-    activity.settle(entry, 'failed' if failed else 'done', message=f'Bug bounty catalogue: {summary}'
+    activity.settle(entry, 'failed' if failed else 'done', message=f'Bug bounty catalog: {summary}'
                     + (''.join(f"; {r['platform']}: {r.get('error', '')}" for r in failed)))
     return results
 
@@ -930,6 +972,21 @@ def correlate_refreshed_cves(seconds=RECORRELATE_SECONDS, batch=RECORRELATE_BATC
     if left:
         correlate_refreshed_cves.delay()
     return {'correlated': done, 'left': left, 'asked': asked}
+
+
+NVD_CROSSCHECK_SECONDS = 3000  # one weekly run stops asking NVD after this long; the cached records let the next week carry on
+
+
+@app.task(name='crosscheck_nvd_ranges', bind=False, queue='cve_feed_queue', time_limit=3600, soft_time_limit=3300)
+def crosscheck_nvd_ranges(seconds=NVD_CROSSCHECK_SECONDS):
+    """Weekly: widen the stored CVE ranges that have a match from NVD's CPE applicability (``manage.py crosscheck_nvd --apply``,
+    cveFeed.range_crosscheck, issue 1161). Each changed CVE is marked for re-correlation and the re-correlation run is queued. The walk stops
+    at ``seconds`` (``done`` False), so a run never reaches the time limit; the next week reads the records already cached."""
+    from cveFeed import range_crosscheck
+    result = range_crosscheck.backfill(apply=True, deadline=time.monotonic() + max(1, int(seconds)))
+    if result['cves']:
+        correlate_refreshed_cves.delay()
+    return {'widened': len(result['cves']), 'failed': len(result['failed']), 'done': result['done']}
 
 
 NEW_CORRELATE_MAX = 2000  # new CVEs one run matches against the inventory (a run of the coverage walk creates up to 1,500)
@@ -1058,6 +1115,8 @@ def correlate_cves(scan_history_id=None, project_slug=None, min_confidence=0.4, 
     from cveFeed import module_line_recheck
     module_line_recheck.recheck_once()  # once after the upgrade: matches a package registry's entry put in range are judged again (#987)
     module_line_recheck.restore_once()  # once: matches of a product whose release is a package version (RELEASE_PACKAGES) open again
+    from cveFeed import open_range_recheck
+    open_range_recheck.recheck_once()  # once after the upgrade: open-ended ranges whose branch the advisory names a fix for are judged again (#1120)
     from cveFeed import locality
     locality.refresh()  # new or changed CVEs: which are only usable from the host itself
     locality.close_local_matches()  # ...never a finding, so any open match on one is closed
@@ -1537,6 +1596,17 @@ def reconcile_invalid_correlations(limit=50):
     from cveFeed import correlation, js_libraries
     from cveFeed.models import BackgroundCursor, CVEMatch
 
+    # Every stored copy of a vendor's own name (cveFeed.httpsys): its open HTTP.sys, Windows and .NET Framework candidates close here, also on
+    # the copies a later scan replaced, which the re-correlation (current scans only) never reaches. A failed sweep is retried by the next run.
+    try:
+        from cveFeed import httpsys, scoring
+        swept = httpsys.close_vendor_candidates()
+        if swept['closed']:
+            scoring.rescore_subdomain_ids(swept['hosts'])
+            logger.info('vendor-front sweep closed %d candidate(s) on %d stored host(s)', swept['closed'], len(swept['hosts']))
+    except Exception:  # noqa: BLE001 - the backfill below still runs; the sweep is retried on the next run
+        logger.exception('vendor-front candidate sweep failed')
+
     batch_size = max(1, min(int(limit), 100))
     with transaction.atomic():
         cursor, _ = BackgroundCursor.objects.select_for_update().get_or_create(lane='invalid_correlation')
@@ -1546,8 +1616,8 @@ def reconcile_invalid_correlations(limit=50):
         if not batch:
             cursor.last_pk = 0
             batch = list(base[:batch_size])
-        closed, by_reason = 0, {}
-        from cveFeed import match_policy
+        closed, reopened, by_reason = 0, 0, {}
+        from cveFeed import match_policy, platform_precond, precond_author
         match_policy.prime_standing(batch)  # what invalid_identity_reason asks of each match, read for the batch at once
         match_policy.prime_sightings(batch)
         try:
@@ -1557,6 +1627,10 @@ def reconcile_invalid_correlations(limit=50):
                     closed += 1
                     kind = js_libraries.closure_kind(reason) or 'identity'
                     by_reason[kind] = by_reason.get(kind, 0) + 1
+                elif not reason and platform_precond.reopen(match):  # a platform closure the host's reading no longer supports (cveFeed.platform_precond)
+                    reopened += 1
+                elif not reason and precond_author.reopen(match):  # a model's precondition closure its rule no longer supports (cveFeed.precond_author)
+                    reopened += 1
         finally:
             match_policy.forget_primed(batch)
         if batch:
@@ -1565,8 +1639,11 @@ def reconcile_invalid_correlations(limit=50):
     if closed:
         logger.info('reconcile_invalid_correlations closed %d of %d matches: %s', closed, len(batch),
                     ', '.join(f'{kind} {count}' for kind, count in sorted(by_reason.items())))
+    if reopened:
+        logger.info('reconcile_invalid_correlations reopened %d of %d matches: an operating system closure no longer holds', reopened, len(batch))
     library = reconcile_library_provenance()
-    return {'reviewed': len(batch), 'closed': closed, 'closed_by_reason': by_reason, 'last_match_id': cursor.last_pk, 'library': library}
+    return {'reviewed': len(batch), 'closed': closed, 'reopened': reopened, 'closed_by_reason': by_reason, 'last_match_id': cursor.last_pk,
+            'library': library}
 
 
 SETTLE_LANE = 'library_body_settle'           # BackgroundCursor: where settle_library_proven_task resumes
@@ -2289,8 +2366,8 @@ _register_retest()
 
 @app.task(name="retest_sweep", bind=False, queue="cve_feed_queue")
 def retest_sweep():
-    from cveFeed.retest import dispatch_deferred_retests
-    return dispatch_deferred_retests()
+    from cveFeed import retest
+    return retest.sweep()
 
 
 @app.task(name='weekly_deep_nuclei', bind=False, queue='cve_feed_queue')
@@ -2491,10 +2568,13 @@ def work_planner_batch(batch_id):
     """One batch of due checks the planner chose, run through the same entry the scan stage uses (``cveFeed.work_planner.execute_batch``): one Sentinel task
     at a time, waited for here. When it ends the planner is asked for the next batch."""
     from cveFeed import work_planner
+    result = None
     try:
-        return work_planner.execute_batch(batch_id)
+        result = work_planner.execute_batch(batch_id)
+        return result
     finally:
-        work_planner.kick()
+        if not (isinstance(result, dict) and result.get('sent') == 0):  # a batch that sent nothing freed no slot: no tick for it
+            work_planner.kick()
 
 
 @app.task(name="ensure_builtin_scanner", bind=False, queue="cve_feed_queue")
@@ -2528,7 +2608,11 @@ def reviewer_ops_checks():
     """Every half hour: the operations checks of docs/AI-REVIEWER.md, raising and resolving the admin alerts (``cveFeed.reviewer``). No AI is
     involved; the reviewer container adds its diagnosis a few times a day. While a client address notice is open its check runs again here, at
     most once an hour, so the notice clears itself soon after the host nginx lines are installed (``cveFeed.client_address.recheck_if_open``)."""
-    from cveFeed import client_address, reviewer
+    from cveFeed import client_address, finding_hosts, reviewer
+    try:
+        finding_hosts.refresh()  # first, so the status the checks read (and every status call after) finds the count ready
+    except Exception:  # noqa: BLE001 - the checks below must still run; the status then shows the last count
+        logger.warning('reviewer ops checks: the finding hosts count failed', exc_info=True)
     result = reviewer.run_ops_checks()
     client_address.recheck_if_open()
     return result
@@ -2604,10 +2688,14 @@ def author_cve_detections():
     """Every 30 minutes: write the shared detection record of every CVE that has none (hottest first, so new CVEs and the back
     catalogue are covered the same way), refresh rules-written checks whose CVE changed, and spend the daily AI budget on the
     CVEs attackers use. See cveFeed.detection and cveFeed.detection_author."""
-    from cveFeed import ai_jobs, detection_author
+    from cveFeed import ai_jobs, check_bank, detection_author
+    bank = check_bank.run_scheduled()  # records another server's model already wrote, before this server's model is asked (docs/CHECK-BANK.md)
     rules_first = detection_author.author_all_rules()  # the whole back catalogue by itself after an update, not a small batch per run
     out = detection_author.author_pending(ai_jobs.ai_on())  # the model's questions are queued for the AI reviewer container
     out['rules_first'] = rules_first
+    out['check_bank'] = bank
+    if ai_jobs.ai_on():  # the product name mappings (cveFeed.alias_author) ride the same schedule, in their own time boxed task
+        author_product_aliases.apply_async()
     from cveFeed import locality
     locality.refresh(limit=100000)
     out['local_closed'] = locality.close_local_matches()  # a CVE the model just judged local-only is never a finding
@@ -2619,6 +2707,22 @@ def author_cve_detections():
     except Exception:  # noqa: BLE001 - the status falls back to a plain count
         logger.exception('could not cache the detection guidance progress')
     return out
+
+
+@app.task(name="author_product_aliases", bind=False, queue="cve_feed_queue", time_limit=600, soft_time_limit=540)
+def author_product_aliases():
+    """Queued by every CVE guidance run (``author_cve_detections``, every 30 minutes): ask the model about the most valuable CVE product names no
+    rule connects to a scanned name, within the day's cap, the check writing reserve and the dollar limits (cveFeed.alias_author.run). Time
+    boxed: the candidate walk stops after ``alias_author.RUN_SECONDS``."""
+    from django.core.cache import cache
+
+    from cveFeed import alias_author
+    if not cache.add('cvengine:alias-author-run', 1, 900):
+        return {'state': 'skipped', 'why': 'a run is already going'}
+    try:
+        return alias_author.run()
+    finally:
+        cache.delete('cvengine:alias-author-run')
 
 
 @app.task(name="build_cve_seed", bind=False, queue="cve_feed_queue", time_limit=3600, soft_time_limit=3300)
@@ -2740,7 +2844,11 @@ def reap_stuck_jobs():
 
 
 def _reap_stuck_jobs():
-    from cveFeed import activity, reaper
+    from cveFeed import activity, reaper, tenant_delete
+    try:
+        tenant_delete.resume()  # a project or organization deletion whose run was lost (a restart, a timeout) is queued again
+    except Exception:  # noqa: BLE001 - the reaper's own work below must run whatever this does
+        logger.warning("could not resume the pending deletions", exc_info=True)
     counts = reaper.reap()
     if counts:
         activity.log('validate', 'Expired stuck jobs a restarted worker left behind: '
@@ -2832,13 +2940,27 @@ def load_cve_seed():
     return {"loaded": True, **counts}
 
 
+def _threat_intel_never_read():
+    """Whether this install has never read its threat intelligence: no source of ``cveFeed.intel.SOURCES`` and no ``feed:threat_intel``
+    record (``feed_health``) has a time it was last checked. Any install that ran the hourly sync once has one, so an update or a restart
+    never counts as a first start."""
+    from cveFeed import feed_health, intel
+    from cveFeed.models import IntelSource
+    names = [*intel.SOURCES, feed_health.PREFIX + 'threat_intel']
+    return not IntelSource.objects.filter(name__in=names, last_checked__isnull=False).exists()
+
+
 @app.task(name="bootstrap_first_run", bind=False, queue="cve_feed_queue")
 def bootstrap_first_run():
     """Once, when a brand-new install's workers come up: load the CVE feed and the threat intelligence now, instead of waiting for
     the first scheduled run (up to 30 minutes for the feed, an hour for threat intelligence), so the first dashboard already has
     CVEs, tiers and matches to show. The sync tasks go on to correlate and auto-fire by themselves. "First run" means the CVE
     table is empty, so an existing install (an update, a restart) never repeats it, and a first attempt that found no network
-    simply tries again the next time a worker starts. A lock keeps several workers starting together from queuing it more than once."""
+    simply tries again the next time a worker starts. A lock keeps several workers starting together from queuing it more than once.
+
+    An install whose catalog was imported before its workers came up (``manage.py import_cve_seed`` during setup) has CVEs but has never
+    read its threat intelligence: KEV additions, EPSS and exploit signals would wait for the first hourly run, and the dashboard's threats of
+    the week would read as empty meanwhile. Such an install gets the same syncs now, threat intelligence first, without loading the seed again."""
     from celery import chain
     from django.core.cache import cache
 
@@ -2846,7 +2968,14 @@ def bootstrap_first_run():
     if CVEEntry.objects.exists():
         if CVEEntry.objects.count() < SEED_BELOW and cache.add("cvengine:seed-offer", 1, timeout=24 * 3600):
             load_cve_seed.apply_async()  # an install that predates the seed and has only a few CVEs gets the catalog too
-        return {"skipped": "the CVE feed is already loaded"}
+        if not _threat_intel_never_read():
+            return {"skipped": "the CVE feed is already loaded"}
+        if not cache.add(BOOTSTRAP_LOCK, 1, timeout=1800):
+            return {"skipped": "a first-run load is already under way"}
+        activity.log("feed", "First start with the CVE catalog already loaded: reading threat intelligence and the CVE feed now, "
+                             "instead of waiting for the schedule")
+        chain(sync_threat_intel.si(), sync_cve_now_feed.si(), backfill_cve_now_feed.si()).apply_async()
+        return {"started": True, "catalog_loaded": True}
     if not cache.add(BOOTSTRAP_LOCK, 1, timeout=1800):
         return {"skipped": "a first-run load is already under way"}
     activity.log("feed", "First start: loading the CVE feed and threat intelligence now, instead of waiting for the schedule")
@@ -2960,6 +3089,17 @@ def weekly_maintenance():
     return result
 
 
+@app.task(name="delete_tenant", bind=False, queue="cve_feed_queue", soft_time_limit=900, time_limit=1200)
+def delete_tenant(kind, pk):
+    """Delete a project or an organization an administrator deleted, in small batches (cveFeed.tenant_delete). Each run lasts a few minutes and
+    queues the next one until the last row is gone; a run that is lost is queued again by reap_stuck_jobs."""
+    from cveFeed import tenant_delete
+    outcome = tenant_delete.run(kind, int(pk))
+    if outcome == "more":
+        tenant_delete.enqueue(kind, pk, countdown=5)
+    return {"kind": kind, "id": pk, "outcome": outcome}
+
+
 @app.task(name="prune_scan_history", bind=False, queue="cve_feed_queue")
 def prune_scan_history():
     """Daily: delete the finished scans older than CVENGINE_SCAN_HISTORY_RETENTION_DAYS (180 by default, 0 keeps everything) that no longer
@@ -2985,13 +3125,31 @@ def prune_scan_history():
     return result
 
 
+OS_PATH_RETRIES = 6  # tries after a daily check that found no scanner to take the survey (a Sentinel restart), before the next day's run
+OS_PATH_RETRY_SECONDS = 30 * 60
+
+
 @app.task(name='check_os_path', bind=False, queue='cve_feed_queue', time_limit=300, soft_time_limit=240)
-def check_os_path():
+def check_os_path(attempt=0):
     """Daily: measure whether the network path the built-in scanner scans from loses a scanner's malformed OS-detection probes (cveFeed.path_probe, a
     ``path_probe`` task on the built-in scanner), and keep the verdict where operating system detection reads it (cveFeed.os_detection). Two
-    packets to each of at most eight hosts the scans already reach; waits for the scanner when it cannot take the work."""
+    packets to each of at most eight hosts the scans already reach; waits for the scanner when it cannot take the work. A run that found no scanner
+    to take it (the Sentinels were restarting) is tried again every half hour, up to ``OS_PATH_RETRIES`` times, instead of leaving the status on
+    \"no scanner could take this work\" until the next day."""
+    from datetime import timedelta
+    from django.utils import timezone
     from cveFeed import os_detection, path_probe
-    return os_detection.record_path(path_probe.check())
+    result = path_probe.check()
+    retry = str(result.get('why') or '').startswith('no scanner could take this work') and int(attempt or 0) < OS_PATH_RETRIES
+    if retry:
+        result['retry_at'] = (timezone.now() + timedelta(seconds=OS_PATH_RETRY_SECONDS)).isoformat()
+    stored = os_detection.record_path(result)
+    if retry:
+        try:
+            check_os_path.apply_async(kwargs={'attempt': int(attempt or 0) + 1}, countdown=OS_PATH_RETRY_SECONDS)
+        except Exception:  # noqa: BLE001 - the next daily run measures it anyway
+            logger.warning('could not queue another operating system path check', exc_info=True)
+    return stored
 
 
 @app.task(name='generate_report', bind=True, queue='report_queue', time_limit=3600, soft_time_limit=3300)

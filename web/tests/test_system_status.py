@@ -137,7 +137,8 @@ class SystemStatusTests(TestCase):
 		state(self.pa, self.da, 'blog.alpha.example', 'blocked', reason='the edge challenged the scanner')
 		state(self.pb, self.db, 'www.beta.example', 'failed')
 		_, data = self.get(self.t_member)
-		self.assertEqual(data['projects'][0]['wordpress'], {'hosts': 2, 'scanned': 1, 'never_scanned': 1, 'reasons': {'blocked': 1}, 'thorough': {}})
+		self.assertEqual(data['projects'][0]['wordpress'], {'hosts': 2, 'scanned': 1, 'never_scanned': 1, 'reasons': {'blocked': 1}, 'thorough': {},
+                                                          'not_checked_no_token': 0})
 		self.assertEqual([p['slug'] for p in data['projects']], ['alpha'])  # the other project's WordPress host is not counted or shown
 
 	def test_an_app_admin_sees_every_project_and_the_infrastructure(self):
@@ -162,14 +163,14 @@ class SystemStatusTests(TestCase):
 	def test_a_late_schedule_is_a_problem_and_a_queue_backlog_a_note(self):
 		_, data = self.run_status(self.t_root)
 		self.assertEqual(data['overall'], 'degraded')
-		self.assertTrue(any('late-task' in p for p in data['problems']))
+		self.assertTrue(any('1 scheduled job is overdue (late task)' in p for p in data['problems']))  # the schedule named in words (status.schedule_label)
 		self.assertTrue(any('waiting in the work queues' in n for n in data['notes']))
 
 	def test_a_silent_beat_is_the_one_problem_instead_of_every_schedule_being_late(self):
 		silent = dict(HEALTH, beat={'state': 'silent', 'seconds_since_tick': 900})
 		_, data = self.run_status(self.t_root, health=silent)
 		self.assertTrue(any('celery beat has not ticked for 15 minutes' in p for p in data['problems']))
-		self.assertFalse(any('late-task' in p for p in data['problems']))
+		self.assertFalse(any('late task' in p for p in data['problems']))
 		self.assertEqual(data['system']['schedules']['beat']['state'], 'silent')
 
 	def test_a_healthy_instance_says_ok(self):

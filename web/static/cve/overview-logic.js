@@ -71,7 +71,7 @@ export function readLink(group) {
 
 const rowsOf = (rows) => (rows || []).filter((r) => r && r.n > 0);
 const link = (r, text) => ({ text, href: hostsLinkHref(r.href) });
-// "(2 Marino, 1 Trifident)" as parts, each project's part a link to that project's hosts
+// "(2 Globex, 1 Stark)" as parts, each project's part a link to that project's hosts
 const projectParts = (rows) => rows.flatMap((r, i) => [...(i ? [", "] : []), link(r, `${r.n} ${r.project}`)]);
 const textOf = (parts) => parts.map((p) => (typeof p === "string" ? p : p.text)).join("");
 
@@ -99,7 +99,6 @@ export function impactPanel(group) {
   return out;
 }
 
-export const foldedTitle = (n) => `${n} more checked: none of your hosts run ${n === 1 ? "it" : "them"}`;
 export const allHostsText = (total) => `All ${Number(total).toLocaleString("en-US")} ${Number(total) === 1 ? "host that needs" : "hosts that need"} you →`;
 export const seeHostsText = (n) => `See the ${plural(n, "host", "hosts")}`;
 
@@ -109,6 +108,25 @@ export const sentinelText = (s) => (s && typeof s.text === "string" ? s.text : "
 // A Fix first link may only open a pane of a project: the finding it names (vulns, hygiene, secrets, with its #anchor), or hosts and situations.
 const PANE = /^\/cve\/[-\w]+\/(hosts|situations|vulns|hygiene|secrets)\/(\?[-\w=%.&~]*)?(#[-\w:]*)?$/;
 export const rowHref = (href) => (typeof href === "string" && PANE.test(href) ? href : "");
+
+// The Post-quantum readiness row (cveFeed.crypto_readiness.overview). A host links to its finding (a pane of a project), the "and N more" line to the
+// Crypto readiness page filtered to one state, and the docs link to the one docs page. Anything else is dropped.
+const PQ_PAGE = /^\/cve\/[-\w]+\/crypto\/(\?state=(broken|classical|supported|ready|not_measured))?$/;
+const PQ_DOCS = "https://github.com/hevnsnt/CVEngine/blob/HEAD/docs/CRYPTO-READINESS.md";
+export const pqPageHref = (href) => (typeof href === "string" && PQ_PAGE.test(href) ? href : "");
+export const pqDocsHref = (href) => (href === PQ_DOCS ? href : "");
+export const PQ_STATES = ["ready", "supported", "classical", "broken", "not_measured"];
+const PQ_LABEL = { ready: "Post-quantum ready", supported: "Hybrid supported", classical: "Classical only", broken: "Broken today", not_measured: "Not measured" };
+// The count line: one entry per state, best first, and the numbers add up to the total the server sent (a state it left out counts 0).
+export function pqCounts(p) {
+  const counts = (p && p.counts) || {};
+  const labels = (p && p.labels) || {};
+  const rows = PQ_STATES.map((s) => ({ state: s, n: Number(counts[s]) || 0, label: labels[s] || PQ_LABEL[s] }));
+  return { rows, total: rows.reduce((n, r) => n + r.n, 0) };
+}
+// "port 443, TLS" for a row of the host list
+export const pqWhere = (row) => [row && row.port ? `port ${row.port}` : "", (row && row.service) || ""].filter(Boolean).join(", ");
+export const pqMore = (n) => `and ${plural(n, "more host", "more hosts")} on the Crypto readiness page`;
 
 // The changes link: the Changes page narrowed to the week (the server sends the start as an ISO time; only its date is used).
 export function changesHref(slug, since) {

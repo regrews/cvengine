@@ -321,6 +321,39 @@ class AgentApiTests(TestCase):
 		self.assertEqual(data['affected'][0]['product'], 'nginx')
 		self.assertEqual(call(self.t_alice, 'GET', '/api/v1/cves/CVE-2099-999')[0], 404)
 
+	def test_known_exploited_lists_are_named_separately_on_rest_and_mcp(self):
+		# every combination of the three lists (and the combined flag cve.now sets) on the REST CVE detail and the MCP get_cve answer:
+		# cisa_kev is CISA's catalog alone, kev stays the combined flag, and the CISA link appears only when CISA lists the CVE
+		from itertools import product
+		from agentapi.services import _cve_context
+		from cveFeed.kev_lists import CISA_CATALOG_URL
+		detail_of = {'cisa_kev': {'added': '2026-11-01', 'ransomware': True, 'name': 'n', 'vendor': 'v', 'product': 'p'},
+		             'vulncheck_kev': {'added': '2026-11-02', 'ransomware': False},
+		             'euvd': {'since': '2026-11-03', 'euvd': 'EUVD-2026-1'}}
+		for listed_in, combined in product(product([False, True], repeat=3), (True, False, None)):
+			intel = {'kev': {name: detail_of[name] for name, on in zip(('cisa_kev', 'vulncheck_kev', 'euvd'), listed_in) if on}} if any(listed_in) else {}
+			self.cve.intel, self.cve.kev = intel, combined
+			self.cve.save()
+			cisa, vuln, euvd = listed_in
+			status, data = call(self.t_alice, 'GET', '/api/v1/cves/CVE-2099-1')
+			self.assertEqual(status, 200)
+			ex = data['exploitation']
+			self.assertEqual(ex['kev'], combined)
+			self.assertEqual(ex['cisa_kev'], True if cisa else False if (any(listed_in) or combined is False) else None, (listed_in, combined))
+			self.assertEqual(ex['vulncheck_kev'], True if vuln else False if (any(listed_in) or combined is False) else None, (listed_in, combined))
+			self.assertEqual(ex['euvd_exploited'], True if euvd else False if (any(listed_in) or combined is False) else None, (listed_in, combined))
+			self.assertEqual(ex['ransomware_use'], {k: v for k, v in (('cisa_kev', True), ('vulncheck_kev', False)) if listed_in[0 if k == 'cisa_kev' else 1]})
+			self.assertEqual(CISA_CATALOG_URL in data['references'], cisa, (listed_in, combined))
+			error, tool = tool_call(self.t_alice, 'get_cve', {'cve_id': 'CVE-2099-1'})
+			self.assertFalse(error)
+			self.assertEqual(tool['exploitation'], ex)
+			self.assertEqual(tool['kev'], combined)
+		# the unit answer agrees with the REST one for the same stored row
+		self.cve.intel = {'kev': {'euvd': detail_of['euvd']}}
+		self.cve.kev = True
+		self.assertEqual(_cve_context(self.cve)['exploitation']['euvd_exploited'], True)
+		self.assertIs(_cve_context(self.cve)['exploitation']['cisa_kev'], False)
+
 	def test_cve_context_is_descriptive_and_keeps_unknown_exploit_signals_unknown(self):
 		self.cve.summary = 'An nginx request parsing flaw can expose data.'
 		self.cve.kev = None
@@ -345,7 +378,8 @@ class AgentApiTests(TestCase):
 		context = services._cve_context(self.cve)
 		self.assertEqual(context['description'], self.cve.original_description)
 		self.assertEqual(context['summary'], self.cve.summary)
-		self.assertIn('https://www.cisa.gov/known-exploited-vulnerabilities-catalog', context['references'])
+		# cve.now merges CISA KEV with other lists, so a flag it gives alone names no list: no CISA link until a list records CISA's listing
+		self.assertNotIn('https://www.cisa.gov/known-exploited-vulnerabilities-catalog', context['references'])
 		self.assertIn('https://vendor.example/advisory', context['references'])
 		self.assertNotIn('https://[bad', context['references'])
 
@@ -2100,6 +2134,27 @@ class TriageApiTests(TestCase):
 		self.assertIn(self.fp_match.id, by_id)
 		self.assertEqual(self.get('routes')[1]['results'][0]['triage']['classification'], 'confirmed')
 		self.assertEqual(self.get('hygiene')[1]['results'][0]['triage']['classification'], 'confirmed')
+
+	def test_list_rows_carry_the_hard_evidence_of_the_detail(self):
+		self.triaged('likely_false_positive')
+		status, detail = self.get(f'findings/match/{self.match.id}')
+		self.assertEqual(status, 200)
+		self.assertTrue(detail['ai']['hard_evidence'])  # the floor came from facts the rules read
+		status, data = self.get('matches')
+		rows = {m['id']: m for m in data['results']}
+		self.assertEqual(rows[self.match.id]['triage']['hard_evidence'], detail['ai']['hard_evidence'])  # the list row: no extra request
+		self.assertEqual(rows[self.fp_match.id]['triage']['hard_evidence'], self.get(f'findings/match/{self.fp_match.id}')[1]['ai']['hard_evidence'])
+
+	def test_untriaged_rows_carry_an_empty_list_and_every_list_returns_lists(self):
+		for path in ('vulnerabilities', 'matches', 'routes', 'hygiene', 'work', 'triage'):
+			status, data = self.get(path)
+			self.assertEqual(status, 200, path)
+			self.assertIsInstance(data['results'], list, path)
+			for row in data['results']:
+				self.assertEqual(row['triage']['status'], 'untracked', path)
+				self.assertEqual(row['triage']['hard_evidence'], [], path)  # never null
+		self.assertGreater(len(self.get('vulnerabilities')[1]['results']), 0)
+		self.assertGreater(len(self.get('matches')[1]['results']), 0)
 
 	def test_work_items_exclude_closed_candidates(self):
 		self.triaged('likely_false_positive')

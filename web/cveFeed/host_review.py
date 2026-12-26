@@ -109,16 +109,19 @@ def services_digest(sub):
     return hashlib.sha1(json.dumps([sorted(ports), listed]).encode()).hexdigest()
 
 
-def state_key(digest, rows):
+def state_key(digest, rows, policy=''):
     """The key of one host state. It holds only facts that matter to a verdict and do not change by themselves: ``digest`` (``services_digest``: the
     ports, products, versions and technologies) and, for each open finding, its kind, its evidence key (a new version or new evidence is a new key),
     its validation status and its retest state (a new check result is a new key). A new, changed or closed finding, a new port or version, a check
     that came back: the host is reviewed again. A new page title, screenshot, address or timestamp is not, and a person's Dismiss holds until the key
-    changes."""
+    changes. ``policy`` is the organization and project review policies (``review_policy.basis_for``): a changed policy is a new question, and
+    '' (no policy set) leaves the key as it was."""
     # a finding a new operator note queued again (Triage.notes_mark, cveFeed.notes) is a new state too; one with no note keeps the key it had
-    basis = json.dumps([digest or '', sorted((r.kind, r.evidence_key or r.signature, r.validation_status or '', r.retest_state or '')
-                                             + ((r.notes_mark,) if getattr(r, 'notes_mark', 0) else ()) for r in rows)])
-    return hashlib.sha1(basis.encode()).hexdigest()
+    parts = [digest or '', sorted((r.kind, r.evidence_key or r.signature, r.validation_status or '', r.retest_state or '')
+                                  + ((r.notes_mark,) if getattr(r, 'notes_mark', 0) else ()) for r in rows)]
+    if policy:
+        parts.append(policy)
+    return hashlib.sha1(json.dumps(parts).encode()).hexdigest()
 
 
 def findings_key(rows):
@@ -129,7 +132,8 @@ def findings_key(rows):
 
 def key_of(state, rows, sub=None):
     """The state key of the host of ``state`` (a ``HostState``) with the open ``rows``: loads the host's services unless ``sub`` is given."""
-    return state_key(services_digest(sub if sub is not None else _load_sub(state)), rows)
+    from cveFeed import review_policy
+    return state_key(services_digest(sub if sub is not None else _load_sub(state)), rows, review_policy.basis_for(state.project_id))
 
 
 def _jsonable(value):
@@ -370,7 +374,8 @@ def _build(project, host, offered, now, raw):
     counts = Counter(e['row'].kind for e in rest)
     secrets, hygiene, screenshots = _secrets(project, host), _hygiene(project, host), _screenshots(project, host)
     injection = sorted(set(injection_guard.families(raw)) | set(injection_guard.verdict_claims(raw.host)) | {name for e in shown for name in e['injection']})  # raw: every string cleaned for this packet, before cleaning
-    key = state_key(services_digest(sub), rows)  # every open finding, not only the ones shown: the sweep reads the same key without building a packet
+    from cveFeed import review_policy
+    key = state_key(services_digest(sub), rows, review_policy.basis_for(project.pk))  # every open finding, not only the ones shown: the sweep reads the same key without building a packet
     header = {
         'host': _host_facts(project, state, sub), 'findings': trusted_findings,
         'not_judged_in_this_call': {'count': len(rest), 'by_kind': dict(sorted(counts.items()))},
@@ -586,11 +591,37 @@ def _day_start(now):
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+# A job that ended with one of these never got a review from the model (the provider refused, timed out or never answered): it is not counted.
+NOT_ANSWERED = OUTAGE + ('provider_auth', 'provider_usage_limit', 'malformed_job')
+
+
+def _answered_today(now):
+    """The rows of today's reviews the model answered, whatever became of the answer: the reviews ``host_review_daily_max`` counts."""
+    from django.db.models import Q
+    return (Q(created_at__gte=_day_start(now), ai_job__answered_at__isnull=False)
+            & ~Q(ai_job__error_category__in=NOT_ANSWERED))
+
+
 def reviews_today(now=None):
-    """Host reviews queued today for the whole install, failed ones included: what ``host_review_daily_max`` counts. A refusal the sweep recorded (a packet
-    that cannot be built: no AI call was made) is not one, though that host still waits its day."""
+    """Host reviews the model answered today for the whole install: what ``host_review_daily_max`` counts. A review still queued, one the provider
+    refused (a rate limit, a timeout, a refused key) and a refusal the sweep recorded (no AI call was made) are not reviews, so a day of rate limits
+    does not use up the cap with attempts that never ran; the sweep still waits before it asks again for such a host."""
     from cveFeed.models import HostReview
-    return HostReview.objects.filter(created_at__gte=_day_start(now or timezone.now())).exclude(status='failed', ai_job__isnull=True).count()
+    return HostReview.objects.filter(_answered_today(now or timezone.now())).count()
+
+
+def _in_flight_today(now):
+    """Today's reviews whose question is with the reviewer container right now (leased, not answered yet)."""
+    from cveFeed.models import HostReview
+    return HostReview.objects.filter(created_at__gte=_day_start(now), status='queued', ai_job__status='leased').count()
+
+
+def _taken(now):
+    """The day's cap as it stands for queuing more: the reviews answered today plus every review still open (queued or answered and not applied,
+    whatever day it was queued), so the open questions can never add up to more reviews than the cap allows."""
+    from django.db.models import Q
+    from cveFeed.models import HostReview
+    return HostReview.objects.filter(_answered_today(now) | Q(status__in=HostReview.OPEN)).count()
 
 
 def available(now=None):
@@ -603,7 +634,7 @@ def available(now=None):
         return False, 'no AI provider is configured'
     if reviewer.paused():
         return False, 'scanning is paused'
-    if reviews_today(now) >= row.host_review_daily_max:
+    if _taken(now or timezone.now()) >= row.host_review_daily_max:
         return False, 'the daily limit of host reviews is used up'
     return True, ''
 
@@ -647,7 +678,7 @@ def request(project, host, priority=5, now=None):
     except HostReviewError as exc:
         raise HostReviewRefused(str(exc), 409) from exc
     offered = {action: {'class': offer.get('class', ''), 'targets': list(offer.get('targets') or [])} for action, offer in built[2].items()}
-    from cveFeed import reviewer
+    from cveFeed import review_policy, reviewer
     from cveFeed.models import ReviewerSettings
     try:
         with transaction.atomic():
@@ -657,7 +688,7 @@ def request(project, host, priority=5, now=None):
             if not ok:
                 raise HostReviewRefused(why, 429 if 'limit' in why else 503)
             review = HostReview.objects.create(project=project, domain=built.domain, host=host, state_key=built.state_key, findings_key=built.findings_key, refs=built[1],
-                                               injection=built.injection)
+                                               injection=built.injection, policy_hashes=review_policy.hashes_for(project.pk))
     except IntegrityError as exc:  # another review of this host was queued at the same moment
         raise HostReviewRefused('a review of this host is already open', 409) from exc
     try:
@@ -698,7 +729,7 @@ def job_admit(job):
     now = timezone.now()
     if review.created_at >= _day_start(now):
         return True  # counted on the day it was queued
-    if reviews_today(now) >= reviewer.settings_row().host_review_daily_max:
+    if reviews_today(now) + _in_flight_today(now) >= reviewer.settings_row().host_review_daily_max:
         return False  # a day whose cap is spent keeps it queued until tomorrow
     type(review).objects.filter(pk=review.pk).update(created_at=now)  # now it counts against today
     return True
@@ -815,6 +846,7 @@ def apply_reply(review, parsed, job, offered):
     as for one finding; the host's own planted text holds every closure of the host), linked to this review. Then the step (``store_step``)."""
     from django.db import transaction
     from cveFeed import injection_guard, reviewer
+    from cveFeed.changes import review_fingerprint
     from cveFeed.models import HostReview, HostState
     now = timezone.now()
     if not HostReview.objects.filter(pk=review.pk, status='queued').update(status='answered'):
@@ -840,7 +872,7 @@ def apply_reply(review, parsed, job, offered):
     with transaction.atomic():  # all or nothing: a crash half way leaves no closure behind a review that says it failed
         for f in findings:
             triage = rows[f['ref']]
-            key = reviewer.review_key(triage, state.fingerprint)
+            key = reviewer.review_key(triage, review_fingerprint(state.state, state.fingerprint))  # the finding reviewer's key: no screenshot in it
             code = 'duplicate' if f['reason_code'] == SAME_AS else f['reason_code']
             body = {'verdict': f['verdict'], 'confidence': f['confidence'], 'reason_code': code, 'review_key': key, 'note': f['note'], 'model': model[:100],
                     'input_tokens': 0, 'output_tokens': 0}
@@ -1164,7 +1196,7 @@ def sweep(limit=SWEEP_BATCH, now=None):
             out['skipped'] = why
             return out
         from cveFeed import reviewer
-        room = reviewer.settings_row().host_review_daily_max - reviews_today(now)
+        room = reviewer.settings_row().host_review_daily_max - _taken(now)
         wanted = max(0, min(limit, room))
         for project, host in due_hosts(wanted * 3, now):  # a few more than wanted: a host that cannot be reviewed gives its place to the next one
             if out['queued'] >= wanted:

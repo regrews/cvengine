@@ -40,6 +40,10 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   .pre { white-space: pre-line; }
   .lead { color: #374151; }
   section.page { break-before: page; }
+  .brief { margin: 4pt 0 14pt; } .brief-head { font-size: 13pt; font-weight: bold; color: #111827; margin: 0 0 3pt; }
+  ol.brief-list { margin: 8pt 0 6pt; padding-left: 16pt; } ol.brief-list li { margin-bottom: 8pt; line-height: 1.45; }
+  .act { font-weight: bold; color: #9a3412; }
+  .newbox { margin: 10pt 0 0; padding: 2pt 0 2pt 10pt; border-left: 2pt solid var(--line); }
   ul.tight, ol.tight { margin: 0 0 6pt; padding-left: 14pt; } ul.tight li, ol.tight li { margin-bottom: 3pt; }
 
   .cover { page: cover; height: 297mm; padding: 34mm 24mm 22mm 30mm; border-left: 10mm solid var(--accent); position: relative; }
@@ -57,6 +61,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   ul.toc li.sub { margin: 0 0 2.5pt; padding-left: 14pt; font-size: 8.5pt; color: #374151; }
   ul.toc li.gap { margin-top: 10pt; }
   ul.toc a::after { content: leader('.') target-counter(attr(href), page); }
+  a.host { color: inherit; text-decoration: underline; text-decoration-color: #c4c4cc; }
   a.pg::after { content: target-counter(attr(href), page); }
 
   table.grid { width: 100%; border-collapse: collapse; font-size: 8.5pt; margin: 0 0 8pt; }
@@ -107,7 +112,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   <div class="client">{{ r.client }}</div>
   <div class="date">{{ r.report_date }}</div>
   <table>
-    {% if r.host %}<tr><td>Host</td><td>{{ r.host_label|default:r.host }}{% if r.host_alias %} ({{ r.host_alias }}){% endif %}</td></tr>{% endif %}
+    {% if r.host %}<tr><td>Host</td><td>{% if r.host_href %}<a class="host" href="{{ r.host_href }}">{{ r.host_label|default:r.host }}</a>{% else %}{{ r.host_label|default:r.host }}{% endif %}{% if r.host_alias %} ({{ r.host_alias }}){% endif %}</td></tr>{% endif %}
     {% if r.host_note %}<tr><td>Note</td><td class="pre">{{ r.host_note }}</td></tr>{% endif %}
     {% if r.scope_kind == 'org' %}<tr><td>Organization</td><td>{{ r.organization }}</td></tr>
     <tr><td>Projects</td><td>{{ r.project }}: {% for n in r.scope_projects.names %}{{ n }}{% if not forloop.last %}, {% endif %}{% endfor %}{% if r.scope_projects.more %} and {{ r.scope_projects.more }} more{% endif %}{% if not r.scope_projects.whole %}. The organization has other projects that you do not have access to; this report does not cover them{% endif %}</td></tr>
@@ -152,7 +157,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   <!--cv:begin--><table class="grid">
     <thead><tr><th>Host</th><th>Heat</th><th class="num">Score</th><th class="num">Open findings</th><th>Open ports</th><th>Owner</th></tr></thead>
     <tbody>{% for h in r.hosts %}<!--cv:row-->
-      <tr><td>{{ h.host_label|default:h.host }}{% if h.alias %}<br><span class="mute small">{{ h.alias }}</span>{% endif %}{% if h.project %}<br><span class="mute small">{{ h.project }}</span>{% endif %}{% if h.technologies %}<br><span class="mute small">{{ h.technologies|join:", " }}</span>{% endif %}</td>
+      <tr><td>{% if h.href %}<a class="host" href="{{ h.href }}">{{ h.host_label|default:h.host }}</a>{% else %}{{ h.host_label|default:h.host }}{% endif %}{% if h.alias %}<br><span class="mute small">{{ h.alias }}</span>{% endif %}{% if h.project %}<br><span class="mute small">{{ h.project }}</span>{% endif %}{% if h.technologies %}<br><span class="mute small">{{ h.technologies|join:", " }}</span>{% endif %}</td>
         <td><span class="chip c-{{ h.heat }}">{{ h.heat }}</span></td><td class="num">{{ h.score }}</td><td class="num">{{ h.findings }}</td>
         <td>{% if h.port_count %}{{ h.ports|join:", " }}{% if h.ports_more %} +{{ h.ports_more }} more{% endif %}{% else %}<span class="mute">none open</span>{% endif %}<br><span class="mute small">{{ h.addresses }} address{{ h.addresses|pluralize:"es" }}</span></td>
         <td>{{ h.owner|default:"not set" }}{% if h.criticality and h.criticality != 'unknown' %}<br><span class="mute small">{{ h.criticality }} criticality</span>{% endif %}</td></tr>{% endfor %}
@@ -175,12 +180,21 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
 
 <section class="page" id="exec">
   <h2>Executive summary</h2>
+  {% if r.needs_now %}<div class="brief">
+  <h3 style="margin-top:0">What needs you</h3>
+  <p class="brief-head">{{ r.needs_now.headline }}</p>{% if r.needs_now.sub %}<p>{{ r.needs_now.sub }}</p>{% endif %}
+  {% if r.needs_now.needs %}<ol class="brief-list">{% for i in r.needs_now.needs %}<li><b><a href="{{ i.link }}">{{ i.what }}</a></b><br>{{ i.why }}<br><span class="act">{{ i.action }}</span> <span class="mute"><b>{{ i.sure }}</b>{{ i.sure_rest }}.</span></li>{% endfor %}</ol>
+  {% if r.needs_now.needs_more %}<p class="small"><a href="{{ r.needs_now.link }}">And {{ r.needs_now.needs_more }} more in cvENGINE</a>: {{ r.needs_now.needs_more_text }}.</p>{% endif %}{% endif %}
+  {% if r.needs_now.hygiene %}<h4>Settings to tidy up</h4>
+  <p class="small mute">None of these is a confirmed vulnerability. Each fix covers every host it names.</p>
+  <ul class="tight">{% for h in r.needs_now.hygiene %}<li><a href="{{ h.link }}"><b>{{ h.action }}</b></a> <span class="mute">{{ h.why }}</span></li>{% endfor %}{% if r.needs_now.hygiene_more %}<li class="mute">And {{ r.needs_now.hygiene_more }} more setting{{ r.needs_now.hygiene_more|pluralize }} in cvENGINE.</li>{% endif %}</ul>{% endif %}
+  {% if r.needs_now.check_owner %}<h4>Check whether these are yours</h4>
+  <p class="small mute">Found on services run by others or on names we could not tie to you, so none is counted above.</p>
+  <ul class="tight">{% for o in r.needs_now.check_owner %}<li><a href="{{ o.link }}"><b>{{ o.what }}</b></a> {{ o.why }} {{ o.action }}</li>{% endfor %}{% if r.needs_now.owner_more %}<li class="mute">And {{ r.needs_now.owner_more }} more to check in cvENGINE.</li>{% endif %}</ul>{% endif %}
+  {% if r.whats_new %}<div class="newbox"><b>New in cvENGINE</b><ul class="tight">{% for n in r.whats_new %}<li>{{ n.text }}</li>{% endfor %}</ul></div>{% endif %}
+  </div>{% endif %}
+  {% if r.needs_now %}<h3>The assessment</h3>{% endif %}
   {% for p in r.executive.paragraphs %}<p>{{ p }}</p>{% endfor %}
-  {% if r.needs_now %}<h3>Needs you now</h3>
-  <p>{{ r.needs_now.headline }}{% if r.needs_now.sub %} {{ r.needs_now.sub }}{% endif %}</p>
-  {% for g in r.needs_now.groups %}<p class="small" style="margin:6pt 0 2pt 0"><b>{{ g.title }} ({{ g.count }} host{{ g.count|pluralize }})</b></p>
-  <ul class="tight">{% for h in g.hosts %}<li><a href="{{ h.link }}">{{ h.label }}</a>, {{ h.project }}: {% for i in h.items %}<a href="{{ i.link }}">{{ i.text }}</a>{% if i.proof or i.heat_note %} ({{ i.proof }}{% if i.proof and i.heat_note %} {% endif %}{{ i.heat_note }}){% endif %}{% if not forloop.last %}; {% endif %}{% endfor %}{% if h.more %}; and {{ h.more }} more finding{{ h.more|pluralize }} of this kind on this host{% endif %}</li>{% endfor %}
-  {% if g.more %}<li><a href="{{ r.needs_now.link }}">and {{ g.more }} more host{{ g.more|pluralize }} in cvENGINE</a></li>{% endif %}</ul>{% endfor %}{% endif %}
   <h3>Issues by severity</h3>
   <table class="grid">
     <thead><tr><th>Severity</th><th class="num">Issues</th><th class="num">Hosts affected</th><th class="num">Findings</th></tr></thead>
@@ -238,10 +252,10 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
     <h4>Affected hosts</h4>
     <table class="grid compact">
       <thead><tr><th>Host</th>{% if r.scope_kind == 'org' %}<th>Project</th>{% endif %}<th>{% if i.kind == 'cve' %}Detected{% elif i.kind == 'scanner' %}Matched at{% else %}Detail{% endif %}</th>{% if i.mixed_basis %}<th>Basis</th>{% endif %}<th>Status</th></tr></thead>
-      <tbody>{% for h in i.hosts %}<tr><td>{{ h.host_label|default:h.host }}{% if h.host_alias %} ({{ h.host_alias }}){% endif %}</td>{% if r.scope_kind == 'org' %}<td>{{ h.project }}</td>{% endif %}<td>{{ h.detail }}</td>{% if i.mixed_basis %}<td>{{ h.basis }}</td>{% endif %}<td>{{ h.tracking.status }}</td></tr>{% endfor %}</tbody>
+      <tbody>{% for h in i.hosts %}<tr><td>{% if h.href %}<a class="host" href="{{ h.href }}">{{ h.host_label|default:h.host }}</a>{% else %}{{ h.host_label|default:h.host }}{% endif %}{% if h.host_alias %} ({{ h.host_alias }}){% endif %}</td>{% if r.scope_kind == 'org' %}<td>{{ h.project }}</td>{% endif %}<td>{{ h.detail }}</td>{% if i.mixed_basis %}<td>{{ h.basis }}</td>{% endif %}<td>{{ h.tracking.status }}</td></tr>{% endfor %}</tbody>
     </table>
     {% if i.hosts_more %}<p class="small mute">And {{ i.hosts_more }} more host{{ i.hosts_more|pluralize }}, listed on the Findings page in cvENGINE.</p>{% endif %}
-    {% if i.tracking %}<p class="small"><b>Remediation tracking.</b></p><ul class="tight small">{% for h in i.tracking %}<li>{{ h.host_label|default:h.host }}: {{ h.tracking.status }}{% if h.tracking.assignee %}, assigned to {{ h.tracking.assignee }}{% endif %}{% if h.tracking.changed %}, changed {{ h.tracking.changed }}{% if h.tracking.changed_by %} by {{ h.tracking.changed_by }}{% endif %}{% endif %}.{% if h.tracking.note %} Notes: <span class="pre">{{ h.tracking.note }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
+    {% if i.tracking %}<p class="small"><b>Remediation tracking.</b></p><ul class="tight small">{% for h in i.tracking %}<li>{% if h.href %}<a class="host" href="{{ h.href }}">{{ h.host_label|default:h.host }}</a>{% else %}{{ h.host_label|default:h.host }}{% endif %}: {{ h.tracking.status }}{% if h.tracking.assignee %}, assigned to {{ h.tracking.assignee }}{% endif %}{% if h.tracking.changed %}, changed {{ h.tracking.changed }}{% if h.tracking.changed_by %} by {{ h.tracking.changed_by }}{% endif %}{% endif %}.{% if h.tracking.note %} Notes: <span class="pre">{{ h.tracking.note }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
     <h4>Recommendations</h4>
     {% if i.upgrade %}<p>{{ i.upgrade }}</p>{% endif %}
     {% if i.remediation %}<p class="pre">{{ i.remediation }}</p>{% endif %}
@@ -252,7 +266,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
     {% if i.confirm.affected %}<p class="small">{{ i.confirm.affected }} {{ i.confirm.not_affected }}</p>{% endif %}
     {% if i.confirm.needs %}<p class="small">{{ i.confirm.needs }}</p>{% endif %}{% endif %}
     {% if i.references or i.cves %}<h4>References</h4>
-    <ul class="tight small">{% for c in i.cves %}{% if not i.references %}<li>{{ c }}</li>{% endif %}{% endfor %}{% for u in i.references %}<li>{{ u }}</li>{% endfor %}{% if i.kev %}<li>CISA Known Exploited Vulnerabilities catalog</li>{% endif %}</ul>{% endif %}
+    <ul class="tight small">{% for c in i.cves %}{% if not i.references %}<li>{{ c }}</li>{% endif %}{% endfor %}{% for u in i.references %}<li>{{ u }}</li>{% endfor %}{% if i.kev %}<li>{{ i.kev_list|capfirst }}</li>{% endif %}</ul>{% endif %}
   </article>
   {% empty %}<p class="callout">No critical, high or medium issues are open, so there is nothing to write up in detail. Lower-rated issues are listed in Appendix {{ r.appendix.minor }}.</p>{% endfor %}
 </section>
@@ -262,7 +276,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   <h3>Scope</h3>
   <table class="grid kv">
     <tr><td>{% if r.scope_kind == 'org' %}Organization{% else %}Project{% endif %}</td><td>{% if r.scope_kind == 'org' %}{{ r.organization }} ({{ r.project }}){% else %}{{ r.project }}{% if r.organization %}, {{ r.organization }}{% endif %}{% endif %}</td></tr>
-    {% if r.host %}<tr><td>Host</td><td>{{ r.host_label|default:r.host }}{% if r.host_alias %} ({{ r.host_alias }}){% endif %}</td></tr>{% endif %}
+    {% if r.host %}<tr><td>Host</td><td>{% if r.host_href %}<a class="host" href="{{ r.host_href }}">{{ r.host_label|default:r.host }}</a>{% else %}{{ r.host_label|default:r.host }}{% endif %}{% if r.host_alias %} ({{ r.host_alias }}){% endif %}</td></tr>{% endif %}
     {% if not r.host %}<tr><td>Targets</td><td>{{ r.scope.targets }}{% if r.scope.target_names %}: {% for n in r.scope.target_names %}{{ n }}{% if not forloop.last %}, {% endif %}{% endfor %}{% if r.scope.targets_more %} and {{ r.scope.targets_more }} more{% endif %}{% endif %}</td></tr>{% endif %}
     <tr><td>Inventory</td><td>{{ r.scope.hosts_total }} host{{ r.scope.hosts_total|pluralize }} in the current inventory</td></tr>
     <tr><td>Completed scans</td><td>{{ r.method.scans }}{% if r.method.first_scan %} (first {{ r.method.first_scan }}, latest {{ r.method.last_scan }}){% endif %}</td></tr>
@@ -280,7 +294,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
     <tbody>{% for s in r.method.services %}<tr><td>{{ s.name }}</td><td class="num">{{ s.assets }}</td><td>{{ s.last }}</td></tr>{% endfor %}</tbody>
   </table>{% else %}<p class="mute">No scanner runs are recorded for this scope.</p>{% endif %}
   <h3>Severity ratings</h3>
-  <p>Each finding gets one of five ratings. cvENGINE first takes the finding&rsquo;s own severity: for a CVE, Critical when it is on CISA&rsquo;s Known Exploited Vulnerabilities (KEV) list or rated CVSS 9.0 or higher, High from CVSS 7.0, Medium from 4.0 and Low below; for a scanner or configuration finding, the severity its check states. It then caps that by what is known about this host (cvENGINE&rsquo;s fire, smoke and ice heat), so the report agrees with the rest of cvENGINE:</p>
+  <p>Each finding gets one of five ratings. cvENGINE first takes the finding&rsquo;s own severity: for a CVE, Critical when it is known to be exploited in the wild (listed by CISA&rsquo;s catalog, VulnCheck KEV or ENISA EUVD) or rated CVSS 9.0 or higher, High from CVSS 7.0, Medium from 4.0 and Low below; for a scanner or configuration finding, the severity its check states. It then caps that by what is known about this host (cvENGINE&rsquo;s fire, smoke and ice heat), so the report agrees with the rest of cvENGINE:</p>
   <table class="grid">
     <thead><tr><th>Rating</th><th>When it is used</th></tr></thead>
     <tbody>
@@ -329,7 +343,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   {% if r.host %}<h2>Appendix {{ r.appendix.inventory }}. Host detail</h2>
   {% with h=r.hosts.0 %}{% if h %}
   <table class="grid kv">
-    <tr><td>Host</td><td>{{ h.host_label|default:h.host }}{% if h.alias %} ({{ h.alias }}){% endif %}</td></tr>
+    <tr><td>Host</td><td>{% if h.href %}<a class="host" href="{{ h.href }}">{{ h.host_label|default:h.host }}</a>{% else %}{{ h.host_label|default:h.host }}{% endif %}{% if h.alias %} ({{ h.alias }}){% endif %}</td></tr>
     {% if h.aliases %}<tr><td>Also answers to</td><td>{{ h.aliases|join:", " }}</td></tr>{% endif %}
     {% if h.address_list %}<tr><td>Addresses</td><td>{{ h.address_list|join:", " }}</td></tr>{% endif %}
     {% if h.title %}<tr><td>Page title</td><td>{{ h.title }}{% if h.http_status %} (HTTP {{ h.http_status }}){% endif %}</td></tr>{% endif %}
@@ -347,7 +361,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   {% if r.hosts %}
   <table class="grid compact">
     <thead><tr><th>Host</th>{% if r.scope_kind == 'org' %}<th>Project</th>{% endif %}<th>Heat</th><th>Open ports</th><th class="num">Findings</th></tr></thead>
-    <tbody>{% for h in r.hosts %}<tr><td>{{ h.host_label|default:h.host }}{% if h.alias %} ({{ h.alias }}){% endif %}</td>{% if r.scope_kind == 'org' %}<td>{{ h.project }}</td>{% endif %}<td>{{ h.heat }}</td>
+    <tbody>{% for h in r.hosts %}<tr><td>{% if h.href %}<a class="host" href="{{ h.href }}">{{ h.host_label|default:h.host }}</a>{% else %}{{ h.host_label|default:h.host }}{% endif %}{% if h.alias %} ({{ h.alias }}){% endif %}</td>{% if r.scope_kind == 'org' %}<td>{{ h.project }}</td>{% endif %}<td>{{ h.heat }}</td>
       <td>{% if h.port_count %}{{ h.ports|join:", " }}{% if h.ports_more %} +{{ h.ports_more }} more{% endif %}{% else %}<span class="mute">none open</span>{% endif %}</td><td class="num">{{ h.findings }}</td></tr>{% endfor %}</tbody>
   </table>
   {% else %}<p class="mute">No hosts in the current inventory.</p>{% endif %}{% endif %}
@@ -374,7 +388,7 @@ secrets, closed findings). What goes into it, and the severity rules, are in cve
   {% if r.closed %}
   <table class="grid">
     <thead><tr><th style="width:32%">Finding</th><th style="width:24%">Host</th><th style="width:20%">Status</th><th>Why it was closed</th></tr></thead>
-    <tbody>{% for f in r.closed %}<tr><td>{{ f.title }}</td><td>{{ f.host_label|default:f.host }}{% if f.host_alias %}<br><span class="mute small">{{ f.host_alias }}</span>{% endif %}{% if f.project %}<br><span class="mute small">{{ f.project }}</span>{% endif %}</td>
+    <tbody>{% for f in r.closed %}<tr><td>{{ f.title }}</td><td>{% if f.href %}<a class="host" href="{{ f.href }}">{{ f.host_label|default:f.host }}</a>{% else %}{{ f.host_label|default:f.host }}{% endif %}{% if f.host_alias %}<br><span class="mute small">{{ f.host_alias }}</span>{% endif %}{% if f.project %}<br><span class="mute small">{{ f.project }}</span>{% endif %}</td>
       <td>{{ f.tracking.status }}{% if f.tracking.changed %}<br><span class="mute small">{{ f.tracking.changed }}{% if f.tracking.changed_by %} by {{ f.tracking.changed_by }}{% endif %}</span>{% endif %}</td>
       <td class="pre">{{ f.tracking.note|default:"No reason recorded" }}</td></tr>{% endfor %}</tbody>
   </table>

@@ -1,9 +1,10 @@
 """Administration API behind /cve/admin/ (session + CSRF, never part of the agent API).
 
 Who may do what:
-  App Admin (superuser)  anything: any account, create/rename/delete organizations and projects, timings.
+  App Admin (superuser)  anything: any account, create/rename/delete organizations and projects, move a project to another organization, timings.
   Org Admin              accounts that belong to their organizations (create, reset password, reset MFA, enable or
-                         disable), memberships in their org or its projects, MFA status, create/delete their projects.
+                         disable), memberships in their org or its projects, MFA status, create/delete their projects, and
+                         move a project between two organizations they both administer.
   everyone else          403.
 Every handler checks the specific org it touches, so an Org Admin of A can never reach B.
 """
@@ -27,9 +28,9 @@ from cveFeed import bounty_switch, mailer, openvas_admin, probe_cache
 
 
 class AdminError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, **extra):
         super().__init__(message)
-        self.status, self.message = status, message
+        self.status, self.message, self.extra = status, message, extra
 
 
 def _body(request):
@@ -87,22 +88,59 @@ def _prefetched(u, name):
     return getattr(u, '_prefetched_objects_cache', {}).get(name)
 
 
-def user_dict(actor, u, managed=None):
-    """``managed``: ``roles.managed_org_ids(actor)`` when the caller already read it. A user from ``users_list`` comes with their memberships and
-    profile prefetched, so a list of 500 users is a handful of queries instead of four per user."""
+def org_project_counts(org_ids):
+    """Live projects per organization for ``org_ids``, in one statement: the "all N projects" of an Org Member's scope."""
+    from django.db.models import Count
+    return dict(Project.objects.filter(org_id__in=org_ids).values('org_id').annotate(n=Count('id')).values_list('org_id', 'n'))
+
+
+def _scope(u, org_rows, project_rows, counts):
+    """What ``u`` can see, in plain words, built only from the memberships the viewer may see (``org_rows`` and ``project_rows`` are
+    already limited to the viewer's organizations, so a name from any other organization never reaches this). An App Admin sees everything;
+    otherwise the organizations they hold a role in (with how many projects each has), then the projects they hold a role in outside those
+    organizations. An invited person already holds their roles, so this is what they will see once they sign in."""
+    if u.is_superuser:
+        return {'everything': True, 'orgs': [], 'projects': [], 'summary': 'Everything'}
+    orgs = sorted({m.org_id: m.org for m in org_rows if m.org.deleting_at is None}.values(), key=lambda o: (o.name.lower(), o.pk))
+    covered = {o.pk for o in orgs}
+    projects = sorted({m.project_id: m.project for m in project_rows
+                       if m.project.deleting_at is None and m.project.org_id not in covered}.values(),
+                      key=lambda p: ((p.org.name.lower() if p.org else ''), p.name.lower(), p.pk))
+    org_items = [{'id': o.pk, 'name': o.name, 'projects': counts.get(o.pk, 0)} for o in orgs]
+    project_items = [{'id': p.pk, 'name': p.name, 'org_id': p.org_id, 'org_name': p.org.name if p.org else ''} for p in projects]
+    names = [o['name'] for o in org_items] + [p['name'] for p in project_items]
+    if not names:
+        summary = 'Nothing yet'
+    elif len(names) <= 2:
+        summary = ' and '.join(names)
+    else:
+        summary = f'{names[0]}, {names[1]} and {len(names) - 2} more'
+    return {'everything': False, 'orgs': org_items, 'projects': project_items, 'summary': summary}
+
+
+def user_dict(actor, u, managed=None, counts=None):
+    """``managed``: ``roles.managed_org_ids(actor)`` when the caller already read it; ``counts``: ``org_project_counts(managed)`` likewise.
+    A user from ``users_list`` comes with their memberships and profile prefetched, so a list of 500 users is a handful of queries instead
+    of four per user."""
     managed = roles.managed_org_ids(actor) if managed is None else managed
     memberships = []
     org_rows = _prefetched(u, 'org_memberships')
     project_rows = _prefetched(u, 'project_memberships')
+    seen_orgs, seen_projects = [], []
     for m in (OrgMembership.objects.filter(user=u).select_related('org') if org_rows is None else org_rows):
         if actor.is_superuser or m.org_id in managed:
+            seen_orgs.append(m)
             memberships.append({'kind': 'org', 'id': m.id, 'scope_id': m.org_id, 'scope_name': m.org.name, 'role': m.role,
                                 'label': roles.ROLE_LABELS.get(('org', m.role), m.role)})
     for m in (ProjectMembership.objects.filter(user=u).select_related('project__org') if project_rows is None else project_rows):
         if actor.is_superuser or m.project.org_id in managed:
+            seen_projects.append(m)
             memberships.append({'kind': 'project', 'id': m.id, 'scope_id': m.project_id,
                                 'scope_name': f'{m.project.name}' + (f' ({m.project.org.name})' if m.project.org else ''),
                                 'role': m.role, 'label': roles.ROLE_LABELS.get(('project', m.role), m.role)})
+    if counts is None:
+        counts = org_project_counts({m.org_id for m in seen_orgs}) if seen_orgs and not u.is_superuser else {}
+    scope = _scope(u, seen_orgs, seen_projects, counts)
     if getattr(u, '_profile_read', False):
         p = u._profile
     else:
@@ -111,13 +149,13 @@ def user_dict(actor, u, managed=None):
             'name': u.get_full_name() or u.username, 'email': u.email, 'is_active': u.is_active, 'is_superuser': u.is_superuser,
             'last_login': u.last_login.isoformat() if u.last_login else None, 'date_joined': u.date_joined.isoformat(),
             'mfa_enabled': bool(p and p.mfa_enabled), 'bugbounty_enabled': bounty_switch.enabled() and (u.is_superuser or bool(p and p.bugbounty_enabled)),
-            'must_change_password': bool(p and p.must_change_password), 'memberships': memberships,
+            'must_change_password': bool(p and p.must_change_password), 'memberships': memberships, 'scope': scope,
             'invite_pending': bool(p and p.must_change_password) and not u.has_usable_password(),
             'role_label': 'App Admin' if u.is_superuser else (memberships[0]['label'] if memberships else 'No access')}
 
 
 def org_dict(o):
-    return {'id': o.id, 'name': o.name, 'slug': o.slug, 'require_mfa': o.require_mfa,
+    return {'id': o.id, 'name': o.name, 'slug': o.slug, 'require_mfa': o.require_mfa, 'deleting': o.deleting_at is not None,
             'projects': [{'id': p.id, 'name': p.name, 'slug': p.slug} for p in o.projects.order_by('name')],
             'members': OrgMembership.objects.filter(org=o).count(), 'admins': OrgMembership.objects.filter(org=o, role='admin').count()}
 
@@ -137,7 +175,8 @@ def users_list(request, actor):
     for u in users:
         u._profile, u._profile_read = profiles.get(u.pk), True
     managed = roles.managed_org_ids(actor)
-    return {'results': [user_dict(actor, u, managed) for u in users], 'actor': {'is_superuser': actor.is_superuser, 'id': actor.id, 'bounty_available': bounty_switch.enabled()},
+    counts = org_project_counts(managed) if users else {}
+    return {'results': [user_dict(actor, u, managed, counts) for u in users], 'actor': {'is_superuser': actor.is_superuser, 'id': actor.id, 'bounty_available': bounty_switch.enabled()},
             'email_ready': mailer.ready()}
 
 
@@ -432,13 +471,20 @@ def org_api_credential_set(request, actor, org_id, service):
     cred.value = value
     cred.save()
     audit(actor, 'org.api_key.set', service, org=org)
-    return {'service': service}
+    out = {'service': service}
+    from cveFeed import wp_token_nudge
+    if wp_token_nudge.is_token_service(service):  # the WordPress sites not checked for want of it are queued now
+        out['wordpress_sites_queued'] = wp_token_nudge.token_changed(set(Project.objects.filter(org=org).values_list('id', flat=True)), saved=True)
+    return out
 
 
 def org_api_credential_delete(request, actor, org_id, service):
     org = _need_org(actor, org_id)
     ApiCredential.objects.filter(org=org, service=service).delete()
     audit(actor, 'org.api_key.remove', service, org=org)
+    from cveFeed import wp_token_nudge
+    if wp_token_nudge.is_token_service(service):
+        wp_token_nudge.token_changed(set(), saved=False)
     return {'deleted': True}
 
 
@@ -471,14 +517,6 @@ def org_excluded_addresses_remove(request, actor, org_id, entry_id):
     return {'removed': cidr}
 
 
-def _drain_project(project):
-    """Everything under ``project`` but its memberships, a bounded batch per transaction (``cveFeed.bounded_delete``): the project's own
-    delete, the cache bump and the audit row then commit together in one short transaction, and a delete that failed part way is finished by
-    deleting again."""
-    from cveFeed import bounded_delete
-    bounded_delete.drain_below(Project, [project.pk], keep=(ProjectMembership,))
-
-
 def orgs_delete(request, actor, org_id):
     if not actor.is_superuser:
         raise AdminError(403, 'only an App Admin can delete organizations')
@@ -488,32 +526,30 @@ def orgs_delete(request, actor, org_id):
     data = _body(request)
     if data.get('confirm') != org.name:
         raise AdminError(400, 'type the organization name to confirm')
-    projects = list(org.projects.all())
+    projects = Project.all_objects.filter(org=org).count()
     if projects and not data.get('delete_projects'):
-        raise AdminError(409, f'it still has {len(projects)} project(s); delete them too to continue')
-    name = org.name
-    from cveFeed import bounded_delete
-    for project in projects:
-        _drain_project(project)
-    bounded_delete.drain_below(Org, [org.pk], keep=(OrgMembership,))
-    with transaction.atomic():
-        for project in projects:
-            project.delete()
-        org.delete()
-        audit(actor, 'org.delete', name, projects=len(projects))
-    return {'deleted': True, 'projects_deleted': len(projects)}
+        raise AdminError(409, f'it still has {projects} project(s); delete them too to continue')
+    # Marked at once (it and its projects leave every list and no Sentinel works for them), then deleted by a background job in small batches
+    # (cveFeed.tenant_delete): a large organization never holds the request, or a lock a Sentinel waits on, for long. Asking again resumes it.
+    from cveFeed import tenant_delete
+    tenant_delete.start_org(actor, org)
+    return {'deleting': True, 'id': org.pk, 'name': org.name, 'projects': projects}, 202
 
 
 # --- projects ------------------------------------------------------------------------------------
 
 def projects_list(request, actor):
-    qs = Project.objects.filter(org_id__in=roles.managed_org_ids(actor)).select_related('org').order_by('org__name', 'name')
-    return {'results': [{'id': p.id, 'name': p.name, 'slug': p.slug, 'org_id': p.org_id, 'org_name': p.org.name} for p in qs]}
+    # every project, those being deleted included (``deleting``): administration shows them as "Deleting NAME..." until the job removes them
+    qs = Project.all_objects.filter(org_id__in=roles.managed_org_ids(actor)).select_related('org').order_by('org__name', 'name')
+    return {'results': [{'id': p.id, 'name': p.name, 'slug': p.slug, 'org_id': p.org_id, 'org_name': p.org.name, 'deleting': p.deleting_at is not None}
+                        for p in qs]}
 
 
 def projects_create(request, actor):
     data = _body(request)
     org = _need_org(actor, data.get('org_id'))
+    if org.deleting_at is not None:
+        raise AdminError(409, 'this organization is being deleted')
     name = str(data.get('name', '')).strip()[:100]
     if len(name) < 2:
         raise AdminError(400, 'give the project a name')
@@ -525,19 +561,35 @@ def projects_create(request, actor):
 
 
 def projects_delete(request, actor, project_id):
-    project = Project.objects.filter(pk=project_id).select_related('org').first() if str(project_id).isdigit() else None
+    # all_objects: a project already being deleted can be asked for again, which queues its job again (a deletion an older release left part way too)
+    project = Project.all_objects.filter(pk=project_id).select_related('org').first() if str(project_id).isdigit() else None
     if not project or not project.org_id or not roles.can_manage_org(actor, project.org_id):
         raise AdminError(404, 'project not found')
     if _body(request).get('confirm') != project.name:
         raise AdminError(400, 'type the project name to confirm')
-    name, org = project.name, project.org
-    _drain_project(project)  # its targets, scans and findings, in bounded batches
-    with transaction.atomic():
-        project.delete()  # cascades to whatever the drain left (its memberships, rows written meanwhile)
-        from cveFeed import snapshot_cache
-        snapshot_cache.bump_on_commit()  # an All projects view counted them
-        audit(actor, 'project.delete', name, org=org)
-    return {'deleted': True}
+    # Marked at once (it leaves every list and page, and no Sentinel works for it), then deleted by a background job in small batches
+    # (cveFeed.tenant_delete): a project of any size never holds the request, or a lock a Sentinel waits on, for long
+    from cveFeed import tenant_delete
+    tenant_delete.start_project(actor, project)
+    return {'deleting': True, 'id': project.pk, 'name': project.name}, 202
+
+
+def projects_move(request, actor, project_id):
+    """Move a project, with everything under it, to another organization (cveFeed.project_move). Body {org_id, name, confirm}: without
+    ``confirm`` it only answers what would change (who loses and gains access, as one sentence); with ``confirm: true`` it moves. The caller must
+    administer both organizations. ``name`` renames it on the way, for a name the new organization already uses."""
+    from cveFeed import project_move
+    project = Project.all_objects.filter(pk=project_id).select_related('org').first() if str(project_id).isdigit() else None
+    if not project or not project.org_id or not roles.can_manage_org(actor, project.org_id):
+        raise AdminError(404, 'project not found')
+    data = _body(request)
+    dest = _need_org(actor, data.get('org_id'))
+    try:
+        if data.get('confirm') is True:
+            return project_move.move(actor, project, dest, data.get('name'))
+        return project_move.plan(project, dest, data.get('name'))
+    except project_move.MoveError as exc:
+        raise AdminError(exc.status, exc.message, **exc.extra) from None
 
 
 # --- timings (App Admin) --------------------------------------------------------------------------
@@ -547,6 +599,81 @@ TIMING_LIMITS = {'cve_sync_minutes': (5, 1440), 'hygiene_hour_utc': (0, 23), 'ct
 
 
 TIMING_SWITCHES = ('ct_fallback_source',)  # on or off: a lookup crt.sh cannot answer asks Cert Spotter (cveFeed.ctmonitor)
+
+
+# --- review policies (issue 1159): plain text appended to the AI finding stages' prompts, per organization and per project. A person writes
+# them here; an agent is refused. The server's own policy is in Settings > AI reviewer (settings_api).
+
+def _policy_writer(request):
+    """Refuses a policy change from an agent or an API token, whatever the text: the change is a person's."""
+    if getattr(request, 'api_token', None) or getattr(request, 'via_agent', False):
+        raise AdminError(403, 'a review policy is written by a person, in Administration in the web interface; an agent may not change it')
+
+
+def _policy_text(data):
+    from cveFeed import review_policy
+    if 'text' not in data:
+        raise AdminError(400, 'text is the review policy (plain text, empty to clear it)')
+    try:
+        return review_policy.validate(data['text'])
+    except ValueError as exc:
+        raise AdminError(400, str(exc))
+
+
+def _policy_out(text, layer):
+    from cveFeed import review_policy
+    from cvengine import ai_prompts
+    return {'layer': layer, 'text': text or '', 'hash': review_policy.text_hash(text or ''), 'length': len(text or ''), 'max': ai_prompts.POLICY_MAX}
+
+
+def _stored_policy(**scope):
+    from cveFeed.models import ReviewPolicy
+    return ReviewPolicy.objects.filter(**scope).values_list('text', flat=True).first() or ''
+
+
+def org_review_policy_get(request, actor, org_id):
+    org = _need_org(actor, org_id)
+    return _policy_out(_stored_policy(org=org), 'organization')
+
+
+def org_review_policy_set(request, actor, org_id):
+    """Save this organization's review policy (body {text}). Only an organization administrator or an App Admin, and only a person."""
+    from cveFeed import review_policy
+    org = _need_org(actor, org_id)
+    _policy_writer(request)
+    text = _policy_text(_body(request))
+    previous = review_policy.text_hash(_stored_policy(org=org))
+    review_policy.set_organization(org, text, actor)
+    audit(actor, 'org.review_policy', org.name, org=org, layer='organization', policy_hash=review_policy.text_hash(text), previous_hash=previous,
+          length=len(text))
+    return _policy_out(text, 'organization')
+
+
+def _need_project(actor, project_id):
+    """The project if the actor may administer it (an App Admin, or an administrator of its organization or of the project). A missing project
+    and one the actor may not administer give the same answer."""
+    project = Project.objects.filter(pk=project_id).first() if str(project_id).isdigit() else None
+    if project is None or (not actor.is_superuser and roles.effective_role(actor, project) != roles.ADMIN):
+        raise AdminError(404, 'project not found')
+    return project
+
+
+def project_review_policy_get(request, actor, project_id):
+    project = _need_project(actor, project_id)
+    return _policy_out(_stored_policy(project=project), 'project')
+
+
+def project_review_policy_set(request, actor, project_id):
+    """Save this project's review policy (body {text}). Only a person who administers the project."""
+    from cveFeed import review_policy
+    project = _need_project(actor, project_id)
+    _policy_writer(request)
+    text = _policy_text(_body(request))
+    previous = review_policy.text_hash(_stored_policy(project=project))
+    review_policy.set_project(project, text, actor)
+    audit(actor, 'project.review_policy', project.name, org=project.org, layer='project', policy_hash=review_policy.text_hash(text),
+          previous_hash=previous, length=len(text))
+    return _policy_out(text, 'project')
 
 
 def timings_get(request, actor):
@@ -1028,8 +1155,11 @@ ROUTES = [
     ('GET', r'orgs/(?P<org_id>\d+)/excluded-addresses', org_excluded_addresses_list),
     ('POST', r'orgs/(?P<org_id>\d+)/excluded-addresses', org_excluded_addresses_add),
     ('DELETE', r'orgs/(?P<org_id>\d+)/excluded-addresses/(?P<entry_id>\d+)', org_excluded_addresses_remove),
+    ('GET', r'orgs/(?P<org_id>\d+)/review-policy', org_review_policy_get), ('PUT', r'orgs/(?P<org_id>\d+)/review-policy', org_review_policy_set),
     ('GET', r'projects', projects_list), ('POST', r'projects', projects_create),
+    ('GET', r'projects/(?P<project_id>\d+)/review-policy', project_review_policy_get), ('PUT', r'projects/(?P<project_id>\d+)/review-policy', project_review_policy_set),
     ('DELETE', r'projects/(?P<project_id>\d+)', projects_delete),
+    ('POST', r'projects/(?P<project_id>\d+)/move', projects_move),
     ('GET', r'timings', timings_get), ('PUT', r'timings', timings_put),
     ('GET', r'audit', audit_list),
     ('GET', r'api-calls', api_calls_list),
@@ -1057,7 +1187,7 @@ def dispatch(request, path):
         try:
             result = fn(request, actor, **match.groupdict())
         except AdminError as exc:
-            return JsonResponse({'error': exc.message}, status=exc.status)
+            return JsonResponse({'error': exc.message, **getattr(exc, 'extra', {})}, status=exc.status)
         data, status = result if isinstance(result, tuple) else (result, 200)
         return JsonResponse(data, status=status)
     return JsonResponse({'error': 'method not allowed' if methods else 'not found'}, status=405 if methods else 404)

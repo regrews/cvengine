@@ -24,7 +24,8 @@ JOBS = [
                 'Capped at 100 a run, 500 a project a day and 2,000 a day.',
         'sends': ['The finding: product, version, CPE, matched range, template name and matcher, URL path (not the host), HTTP status code, '
                   'extracted values (secrets masked), hygiene evidence such as an SPF record',
-                  'For a CVE match: the CVE text, its guidance and the host context (below)',
+                  'For a CVE match: the CVE text, its guidance, the tl;drCVE write-up when one exists (public text, without its check commands) '
+                  'and the host context (below)',
                   'For a web route: the page title, content type and cookie names, and counts of sensitive data types (never a sample)',
                   'On a retry after a rejected answer: the model\'s own previous answer'],
         'never': ['Raw HTTP requests, response bodies, headers or cookie values', 'Fields named host, IP, URL, password, token, key or secret',
@@ -123,7 +124,7 @@ JOBS = [
     {
         'id': 'cve_detection', 'stages': ('cve_detection',), 'group': 'improve',
         'title': 'CVE guidance (detection records)',
-        'purpose': 'Writes, for one CVE, how to recognise it, how to confirm it safely and what a false positive looks like. One record is '
+        'purpose': 'Writes, for one CVE, how to recognize it, how to confirm it safely and what a false positive looks like. One record is '
                    'shared by every project.',
         'when': 'Twice an hour, for the CVEs attackers use first (KEV, public exploits, high EPSS or CVSS). 25 a day by default; '
                 '"Write guidance now" in Settings can ask for up to 5,000 at once.',
@@ -133,6 +134,19 @@ JOBS = [
         'changes': 'Updates the shared record, which then feeds triage and the checks offered to agents. Matches of that CVE are re-triaged. '
                    'An AI answer can never mark a CVE "local only" and close matches by itself.',
         'switch': 'Set "CVE guidance written by the model per day" to 0 in Settings. Rules-written records are kept either way.',
+    },
+    {
+        'id': 'alias_mapping', 'stages': ('alias_mapping',), 'group': 'improve',
+        'title': 'Product name mappings',
+        'purpose': 'Says which names a scan reports for a CVE product name that no rule connects yet ("Microsoft Exchange smtpd" for an Exchange '
+                   'Server release), so those CVEs reach the hosts that run the product. Fixed rules check every name before it is used.',
+        'when': 'With the CVE guidance runs, most valuable names first (vendors seen on your hosts, KEV CVEs). 300 names a day by default.',
+        'sends': ['Public product names only: the vendor and product as CVE records spell them, how many CVEs name it, and up to 40 product '
+                  'names your scans reported for that vendor'],
+        'never': ['Host names, IP addresses, domains, projects, findings or versions'],
+        'changes': 'An accepted name makes hosts that show it likely matches of the product\'s KEV and critical CVEs, patch level unknown, '
+                   'never confirmed. A name that fails a rule is refused or held for an administrator.',
+        'switch': 'Set "Product name mappings asked per day" to 0 in Settings.',
     },
     {
         'id': 'template_generation', 'stages': ('template_generation',), 'group': 'improve',
@@ -296,6 +310,7 @@ def state(include_counts=False):
         'nuclei_targeting': (on, ''),
         'cve_detection': (on and bool(getattr(row, 'cve_guidance_daily', 0)), 'its daily limit is 0'),
         'template_generation': (on, ''),
+        'alias_mapping': (on and bool(getattr(row, 'alias_names_per_day', None) is None or getattr(row, 'alias_names_per_day', 0)), 'its daily limit is 0'),
         'template_validation': (on and bool(rs and rs.template_validation_enabled), 'off in Settings'),
         'autotune_advisor': (on and bool(at and at.advisor and at.mode != 'off') and _flag('CVENGINE_AUTOTUNE'), 'off in Settings'),
         'connection_test': (row is not None, ''),

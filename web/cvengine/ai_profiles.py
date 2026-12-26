@@ -44,7 +44,7 @@ CACHE_TTLS = ('5m', '1h')
 # targeting: seconds apart), and 'off' when calls are rarer than hourly (a write that is never read costs 25% to 100% more than no cache).
 # A stage that is not listed gets DEFAULT_CACHE_TTL. A stage's prefix shorter than cache_min_tokens is never marked, whatever is here.
 STAGE_CACHE_TTL = {
-	'cve_detection': '1h',
+	'cve_detection': '1h', 'alias_mapping': '1h',
 	'finding_triage': '5m', 'finding_triage_repair': '5m', 'validation_plan': '5m', 'nuclei_tag_selection': '5m',
 	'host_review': '5m', 'host_review_repair': '5m', 'local_check_suggestion': '5m', 'template_generation': '5m', 'template_validation': '5m', 'assessment_review': '5m', 'cve_confirmation': '5m',
 	'nuclei_targeting': 'off',  # its system prompt carries the offered tag list, which differs between scans: a write nobody reads costs 25% more
@@ -74,13 +74,29 @@ TRANSPORTS = ('anthropic', 'openai_chat', 'ollama')
 # ----------------------------------------------------------------------------- reasoning: which mechanism a model has
 
 _OPENAI_NO_EFFORT = re.compile(r'o1-mini|o1-preview|chat')  # o1-mini, o1-preview and the *-chat-latest aliases refuse reasoning_effort
-_OPENAI_REASONING = re.compile(r'^(?:o\d+|gpt-5)(?:[.-]|$)')
+_OPENAI_REASONING = re.compile(r'^(?:o\d+|gpt-5|gpt-6)(?:[.-]|$)')
+# The effort that switches an OpenAI model's reasoning off: `none` from gpt-5.1 on and for the gpt-6 family, `minimal` for the first gpt-5
+# models (gpt-5, gpt-5-mini, gpt-5-nano), which do not take `none`. Checked with real requests on 2026-12-05 (gpt-5-mini took `minimal`,
+# gpt-5.4-nano and gpt-6-luna took `none`). The o-series cannot be switched off: None.
+_OPENAI_NONE = re.compile(r'^(?:gpt-5\.[1-9]\d*|gpt-6)(?:[.-]|$)')
+_OPENAI_MINIMAL = re.compile(r'^gpt-5(?:-|$)')
+
 
 
 def _openai_reasoning(model):
-	"""OpenAI's o-series and gpt-5 family take ``reasoning_effort`` (chat completions)."""
+	"""OpenAI's o-series, gpt-5 and gpt-6 families take ``reasoning_effort`` (chat completions)."""
 	name = (model or '').lower().removeprefix('openai/')
 	return 'effort' if _OPENAI_REASONING.match(name) and not _OPENAI_NO_EFFORT.search(name) else 'none'
+
+
+def openai_off_effort(model):
+	"""The ``reasoning_effort`` that switches this OpenAI model's reasoning off (``none`` or ``minimal``), or None when it has none."""
+	name = (model or '').lower().removeprefix('openai/')
+	if _OPENAI_NONE.match(name):
+		return 'none'
+	if _OPENAI_MINIMAL.match(name):
+		return 'minimal'
+	return None
 
 
 _CLAUDE = re.compile(r'claude-(?:(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)|(\d+)(?:-(\d{1,2}))?-(opus|sonnet|haiku)(?!\w))')
@@ -204,9 +220,8 @@ PROFILES = {p.id: p for p in (
 _BUDGET = {'low': 1024, 'medium': 4096, 'high': 8192, 'max': 16384}
 BUDGET_MINIMUM = 1024
 ANSWER_ROOM = 1024
-# OpenAI: `max` is sent as `high`, `off` is not sent at all.
-# UNVERIFIED: newer OpenAI models also take `minimal` (gpt-5), `none` (gpt-5.1 and later) and `xhigh`, and which model takes which was not
-# checked, so a model that rejects one would fail the request; `off` and `max` stay on the values every effort model is documented to take.
+# OpenAI: `max` is sent as `high`; `off` is sent as the model's own off value (``openai_off_effort``: `none` or `minimal`), or not at all
+# for a model that cannot be switched off (the o-series). `xhigh` is not used.
 _OPENAI_EFFORT = {'low': 'low', 'medium': 'medium', 'high': 'high', 'max': 'high'}
 _OLLAMA_LEVEL = {'low': 'low', 'medium': 'medium', 'high': 'high', 'max': 'high'}
 
@@ -232,9 +247,9 @@ def reasoning_plan(provider_id, model, level, max_tokens=None):
 	if not profile.reasoning_field:
 		return {}, f'{profile.label} is switched on the server (its own setting for the model), not by a request field'
 	if profile.reasoning_field == 'reasoning_effort':  # OpenAI
-		effort = _OPENAI_EFFORT.get(level)
+		effort = openai_off_effort(model) if level == 'off' else _OPENAI_EFFORT.get(level)
 		if effort is None:
-			return {}, f'{profile.label} models cannot be switched off from here'
+			return {}, f'{profile.label} {model or "(default model)"} cannot have its reasoning switched off'
 		return {'reasoning_effort': effort}, ''
 	if profile.reasoning_field == 'think':  # Ollama
 		name = (model or '').lower()
@@ -266,7 +281,7 @@ def reasoning_plan(provider_id, model, level, max_tokens=None):
 STAGE_ANSWER_CAPS = {
 	'finding_triage': 400, 'finding_triage_repair': 400,  # a short JSON object
 	'local_check_suggestion': 1024, 'rdp_screenshot': 1024, 'validation_plan': 1024, 'operations_check': 4000,
-	'finding_review': 4000, 'host_review': 6000, 'host_review_repair': 6000, 'autotune_advisor': 2000, 'cve_detection': 8192,
+	'finding_review': 4000, 'host_review': 6000, 'host_review_repair': 6000, 'autotune_advisor': 2000, 'cve_detection': 8192, 'alias_mapping': 1500,
 	'template_generation': 6144,  # a whole detection template (YAML with requests, matchers and extractors)
 	'template_validation': 4096,  # the fixture (two short responses) or the critique of an AI-written template: a small JSON object
 	'nuclei_targeting': 3000,  # up to 25 host numbers, each with its tags and severities (an AI job)
@@ -275,6 +290,45 @@ STAGE_ANSWER_CAPS = {
 # servers. Without room of its own it can take the whole limit before the first word of the answer (stop reason max_tokens, no text), so
 # the limit sent is the answer's room PLUS this reserve; the reserve follows the Reasoning setting and is 0 when no thinking can happen.
 THINKING_RESERVE = {None: 2048, 'off': 0, 'low': 2048, 'medium': 4096, 'high': 8192, 'max': 16384}
+# The reasoning effort each stage asks for when the operator chose no Reasoning level (Settings, AI model, or CVENGINE_AI_REASONING), sent only to a
+# model whose effort is a request field (mechanism 'effort': OpenAI's o-series and GPT-5 family). Naming it also gives the request a reply limit,
+# the stage's answer room (STAGE_ANSWER_CAPS) plus the level's THINKING_RESERVE, where OpenAI is otherwise sent none, so one answer cannot run on.
+# The levels were measured, not assumed: on 50 finding triages of a live install, GPT-5 mini at medium (the provider's default) agreed with the
+# stored verdicts on 41 and at low on only 34, and low kept 7 of 16 closures where medium kept 11. So every stage that judges a finding, plans a check,
+# picks scan tags or writes or checks a detection stays at medium, and only the advisory stages a person reads go to low. A stage that is not
+# listed gets nothing (the provider's default, no limit). CVENGINE_AI_STAGE_REASONING=off sends no stage level and no stage limit, as before.
+STAGE_REASONING = {
+	'finding_triage': 'medium', 'finding_triage_repair': 'medium', 'nuclei_targeting': 'medium', 'validation_plan': 'medium', 'cve_detection': 'medium', 'alias_mapping': 'medium',
+	'template_validation': 'medium', 'rdp_screenshot': 'medium', 'local_check_suggestion': 'low', 'autotune_advisor': 'low',
+}
+
+
+# A model whose stage levels were measured apart from the table above, on the same sample of a live install's findings (an offline comparison:
+# ``manage.py ai_compare``). The level each stage of that model asks for; a stage it does not list keeps STAGE_REASONING. Measured 2026-12-05 on
+# 182 finding triages: gpt-6-luna with reasoning off agreed with the stored decisions on 67.6% (real, unsure, not real) where gpt-5-mini asked again
+# at medium agreed on 78.6%; at low it agreed on 78.0%, missed no critical, high or KEV finding and costs a tenth of gpt-5-mini at medium per call.
+MODEL_STAGE_REASONING = {
+	'gpt-6-luna': {'finding_triage': 'low', 'finding_triage_repair': 'low'},
+}
+
+
+def _model_family(model):
+	name = (model or '').lower().removeprefix('openai/')
+	return next((family for family in MODEL_STAGE_REASONING if name == family or name.startswith(family + '-')), None)
+
+
+def stage_reasoning(stage, model=None):
+	"""The reasoning level ``stage`` asks for when the operator set none (``MODEL_STAGE_REASONING`` for a measured ``model``, else
+	``STAGE_REASONING``), or None: a stage that is not listed, or every stage when ``CVENGINE_AI_STAGE_REASONING`` is ``off``, ``0``, ``false`` or ``no``."""
+	import os
+	if os.environ.get('CVENGINE_AI_STAGE_REASONING', '').strip().lower() in ('off', '0', 'false', 'no'):
+		return None
+	family = _model_family(model)
+	if family and stage in MODEL_STAGE_REASONING[family]:
+		return MODEL_STAGE_REASONING[family][stage]
+	return STAGE_REASONING.get(stage)
+
+
 REPLY_CEILING = 32768  # the largest reply limit ever sent: the Settings range's top
 # A reply cut off at its limit is asked once more with RETRY_FACTOR times the answer room, never more than RETRY_CEILING tokens in all (the
 # operator's own limit is the base, the retry may exceed it only up to this ceiling, and a limit already at it is not retried).

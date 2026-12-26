@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 
 from django.utils import timezone
 
-from cveFeed import match_policy
+from cveFeed import match_policy, review_policy
 from cveFeed.secret_redaction import mask_extracted, redact_text
 from cvengine.ai_providers import clean_text
 
@@ -305,17 +305,45 @@ def overridden(verdict, row):
     return bool(said) and (getattr(row, 'classification', '') or '') != said
 
 
-def version_unknown_outcome(java_unknown=False, runtime_unknown=False, bundled_inferred=False, range_read=False, windows_patch_unknown=False):
+def version_unknown_outcome(java_unknown=False, runtime_unknown=False, bundled_inferred=False, range_read=False, windows_patch_unknown=False,
+                            product_unversioned=False):
     """The stored answer for a CVE match whose advisory gives no usable version range, whose Java runtime's (``java_unknown``) or language
     runtime's (``runtime_unknown``) version was not read, whose bundled component's version is only inferred (``bundled_inferred``), or whose
     edge appliance build was read only as a range (``range_read``), or whose Windows release is known with its patch level unknown
     (``windows_patch_unknown``): needs validation, with the reason shown to the reader. Not a model answer,
     so nothing of the model is recorded."""
     reason = match_policy.unknown_reason({'java_unknown': java_unknown, 'runtime_unknown': runtime_unknown, 'bundled_inferred': bundled_inferred,
-                                           'range_read': range_read, 'windows_patch_unknown': windows_patch_unknown})
+                                           'range_read': range_read, 'windows_patch_unknown': windows_patch_unknown,
+                                           match_policy.UNVERSIONED_FLAG: product_unversioned})
     return {'classification': 'needs_validation', 'reason': reason, 'model_classification': '',
             'model_reason': '', 'overridden': False, 'impact': '', 'severity_adjust': 0, 'severity_reason': '', 'remediation': '',
             'validation_notes': [], 'invalid_output': False}
+
+
+# An informational scanner template that only records what the scanner saw (a version, a header, a certificate detail, a service), with no CVE: the
+# matcher firing is the whole of the evidence and the rating is information, so a model has nothing to decide. Its stored answer is reached by
+# rule, the same for every host (``deterministic-policy``), and no provider call is made. CVENGINE_TRIAGE_INFO_RULE=off asks the model again.
+INFO_TEMPLATE_REASON = ('An informational scanner template: it records what the scan saw on this host (a version, a header, a certificate '
+                        'detail or a service) and it matched here. It reports a fact, not a flaw, so it is kept at information without an AI review.')
+
+
+def info_rule_on():
+    import os
+    return os.environ.get('CVENGINE_TRIAGE_INFO_RULE', '').strip().lower() not in ('off', '0', 'false', 'no')
+
+
+def info_template(d):
+    """Whether description ``d`` is an informational scanner template with no CVE (``INFO_TEMPLATE_REASON``)."""
+    if d.get('kind') != 'nuclei' or not info_rule_on():
+        return False
+    facts, payload = d.get('facts') or {}, d.get('payload') or {}
+    return (facts.get('severity') or 0) == 0 and facts.get('source') != 'nuclei-cve' and not payload.get('cve_ids')
+
+
+def info_template_outcome():
+    """The stored answer of an informational template (``info_template``): likely, at its own severity. Not a model answer."""
+    return {'classification': 'likely', 'reason': INFO_TEMPLATE_REASON, 'model_classification': '', 'model_reason': '', 'overridden': False,
+            'impact': '', 'severity_adjust': 0, 'severity_reason': '', 'remediation': '', 'validation_notes': [], 'invalid_output': False}
 
 
 def adjusted_severity(base, adjust, has_hard_evidence):
@@ -362,10 +390,19 @@ def revalidation_key(description):
     return hashlib.sha1(blob.encode()).hexdigest()
 
 
+def policy_salted(signature, basis):
+    """The triage signature with the project's organization and project review policies in it (issue 1159), so projects with different
+    policies never share an answer. ``basis`` is '' when neither is set: the signature is then the one it always was."""
+    if not basis:
+        return signature
+    return hashlib.sha256(f'{signature}|policy|{basis}'.encode()).hexdigest()[:40]  # a cache key, the length of the plain one
+
+
 def effective_signature(description, review_nonce=''):
     """Evidence signature, with a persisted nonce only for an explicit fresh review."""
-    return (signature_for(description['kind'], [description['signature_fields'], review_nonce])
-            if review_nonce else description['signature'])
+    if review_nonce:
+        return policy_salted(signature_for(description['kind'], [description['signature_fields'], review_nonce]), description.get('review_basis', ''))
+    return description['signature']
 
 
 # ----------------------------------------------------------------------------- evidence builders (pure, duck-typed)
@@ -486,6 +523,49 @@ def affected_brief(affected, names=()):
     return out
 
 
+TLDRCVE_HINT_NOTE = ('A plain-English write-up of this CVE from tl;drCVE (tldrcve.com, CC BY 4.0). It is a hint about who is affected: '
+                     'the scan evidence above decides, and its verdict is not a reading of this host.')
+
+
+def _tldrcve_of(cve):
+    intel = getattr(cve, 'intel', None)
+    writeup = intel.get('tldrcve') if isinstance(intel, dict) else None
+    return writeup if isinstance(writeup, dict) else None
+
+
+def tldrcve_hint(cve, names=()):
+    """The tl;drCVE write-up of a CVE as a triage hint (cveFeed.intel ``tldrcve``): verdict, scare level, what it needs, the affected
+    conditions and the first fixed versions. The check commands are never stored, so none reach the model. None without a write-up."""
+    from cveFeed.intel import TLDRCVE_VERDICTS
+    writeup = _tldrcve_of(cve)
+    if not writeup:
+        return None
+    page = writeup.get('page') if isinstance(writeup.get('page'), dict) else {}
+    out = {'note': TLDRCVE_HINT_NOTE, 'verdict': TLDRCVE_VERDICTS.get(writeup.get('verdict') or '', ''),
+           'scare': writeup.get('scare'), 'scare_label': _s(writeup.get('scare_label'), 40),
+           'needs': {'no_login': writeup.get('no_login'), 'exploit': _s(writeup.get('exploit'), 40), 'attacks': _s(writeup.get('attacks'), 40)},
+           'tldr': _prose(writeup.get('tldr'), 800, names), 'updated': _s(writeup.get('updated'), 40)}
+    affected = [{'condition': _prose(a.get('label'), 200, names), 'detail': _prose(a.get('text'), 800, names)}
+                for a in (page.get('affected') or [])[:8] if isinstance(a, dict) and a.get('label')]
+    if affected:
+        out['affected_when_all_true'] = affected
+    fixed = [{k: _s(f.get(k), 80, names) for k in ('product', 'line', 'fixed') if f.get(k)} for f in (page.get('fixed_in') or [])[:20] if isinstance(f, dict)]
+    if fixed:
+        out['fixed_in'] = fixed
+    return out
+
+
+def intelligence_key(cve):
+    """The ``intelligence`` signature field of a CVE match: what the CVE feed and the threat sources say of the CVE. A new tl;drCVE verdict or
+    page update asks the finding again; a CVE with no write-up keeps the key it had before tl;drCVE was read, so adding the source asks nothing."""
+    blob = [cve.affected, cve.cvss, cve.kev, cve.epss_reached, cve.exploit_db, cve.original_description or cve.summary]
+    writeup = _tldrcve_of(cve)
+    if writeup:
+        page = writeup.get('page') if isinstance(writeup.get('page'), dict) else {}
+        blob.append({'tldrcve': [writeup.get('verdict') or '', page.get('updated') or writeup.get('updated') or '']})
+    return hashlib.sha1(json.dumps(blob, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def describe_cve_match(m):
     """The facts, prompt payload and signature fields of one CVEMatch (``m.cve_entry`` and ``m.subdomain`` loaded)."""
     from cveFeed import detection
@@ -504,6 +584,8 @@ def describe_cve_match(m):
         facts['range_read'] = True  # only a range of an edge appliance's builds was read from outside (cveFeed.edge_builds)
     if facts['version_unknown'] and match_policy.evidence_flag(evidence, 'windows_patch_unknown'):
         facts['windows_patch_unknown'] = True  # the Windows release is known, its update revision is not (cveFeed.windows_builds)
+    if facts['version_unknown'] and match_policy.evidence_flag(evidence, match_policy.UNVERSIONED_FLAG):
+        facts[match_policy.UNVERSIONED_FLAG] = True  # a vendor-built product seen without a version (correlation._unversioned_rows)
     if facts['version_unknown'] and match_policy.evidence_flag(evidence, 'bundled_inferred'):
         facts['bundled_inferred'] = True  # a bundled component's version was inferred from the product release (cveFeed.bundled_components)
     facts['version_only'] = match_policy.version_only(getattr(m, 'source', ''), evidence, m.version_in_range, facts['template_result'],
@@ -533,6 +615,9 @@ def describe_cve_match(m):
     guidance = detection.prompt_guidance(cve)  # earlier notes on what makes this CVE apply or not: a hint, the evidence above decides
     if guidance:
         payload['cve']['guidance'] = guidance
+    writeup = tldrcve_hint(cve, names)  # a person's plain-English write-up of the CVE (tl;drCVE): a hint, the evidence above decides
+    if writeup:
+        payload['cve']['tldrcve'] = writeup
     library = library_brief(evidence, names)
     if library:
         payload['library'] = library
@@ -563,8 +648,7 @@ def describe_cve_match(m):
               **({'library': hashlib.sha1(json.dumps(library, sort_keys=True).encode()).hexdigest()[:16]} if library else {}),
               **({'openvas': [scanner.get('qod'), scanner.get('qod_type'), scanner.get('fixed_version', '')]} if scanner else {}),
               **({'nessus': [nessus.get('plugin'), nessus.get('confirmed', False)]} if nessus else {}),
-              'intelligence': hashlib.sha1(json.dumps([cve.affected, cve.cvss, cve.kev, cve.epss_reached, cve.exploit_db,
-                                                       cve.original_description or cve.summary], sort_keys=True, default=str).encode()).hexdigest()[:16]}
+              'intelligence': intelligence_key(cve)}
     cvss = cve.cvss
     base = 4 if cvss and cvss >= 9 else 3 if cvss and cvss >= 7 else 2 if cvss and cvss >= 4 else 1 if cvss else 0
     # a match the distribution has a fixed build for (distro backport) and that rests on its version alone is asked after every match with no
@@ -624,7 +708,7 @@ def openvas_brief(m, evidence, names=()):
     elif evidence.get('generic_check'):
         # cveFeed.openvas_scan.generic_check: the NVT saw a behaviour (TRACE enabled...) that several vendors' advisories share; its QoD is about
         # the behaviour, so whether this CVE's product runs on the host is the question, not settled by the check
-        out['tested'] = ('a behaviour several vendors\' advisories share, not this CVE\'s product: the check identified no product or version, '
+        out['tested'] = ('a behavior several vendors\' advisories share, not this CVE\'s product: the check identified no product or version, '
                          'so its quality of detection does not say this CVE applies')
     fix_note = _scanner_fix_note(evidence.get('installed_version'), evidence.get('fixed_version'))
     if fix_note:
@@ -1214,7 +1298,8 @@ def describe(finding):
     d.update(base)
     if d['kind'] != 'cve_match':
         d['signature_fields']['shown'] = shown_digest(d)
-    d['signature'] = signature_for(d['kind'], d['signature_fields'])
+    d['review_basis'] = review_policy.basis_for(d.get('project_id'))  # the project's organization and project review policies (issue 1159)
+    d['signature'] = policy_salted(signature_for(d['kind'], d['signature_fields']), d['review_basis'])
     d['evidence_key'] = evidence_key_for(d['kind'], d['signature_fields'])
     d['first_seen'] = d['first_seen'] or timezone.now()
     return d
@@ -1713,14 +1798,14 @@ def _finish_call(call, status):
     return TriageCall.objects.filter(pk=call.pk, status='running').update(status=status, finished_at=timezone.now())
 
 
-def _save_answer(call, kind, signature, outcome, model, origin=None):
+def _save_answer(call, kind, signature, outcome, model, origin=None, policy=None):
     from django.db import transaction
     from cveFeed.models import TriageCall
     with transaction.atomic():
         current = TriageCall.objects.select_for_update().get(pk=call.pk)
         if current.status != 'running' or current.expires_at <= timezone.now():
             return None
-        verdict = _store_verdict(kind, signature, outcome, model, origin)
+        verdict = _store_verdict(kind, signature, outcome, model, origin, policy)
         current.status, current.finished_at = 'succeeded', timezone.now()
         current.save(update_fields=['status', 'finished_at'])
         return verdict
@@ -1849,16 +1934,16 @@ def _local_checks_answer(job, text):
     return None
 
 
-def _store_verdict(kind, signature, outcome, model, origin=None):
+def _store_verdict(kind, signature, outcome, model, origin=None, policy=None):
     """Store the answer for one signature. ``origin`` is ``(project id, host)`` of the finding the model was asked about: a closing answer
-    is reused only there (``closure_reusable``)."""
+    is reused only there (``closure_reusable``). ``policy`` is the review policies' short hashes the model was asked under (issue 1159)."""
     from django.db import IntegrityError
 
     from cveFeed.models import TriageVerdict
     fields = {k: outcome[k] for k in ('classification', 'reason', 'model_classification', 'model_reason', 'overridden', 'impact',
                                       'severity_adjust', 'severity_reason', 'remediation', 'validation_notes', 'invalid_output')}
     project_id, host = origin or (None, '')
-    fields.update(project_id=project_id, host=(host or '')[:500])
+    fields.update(project_id=project_id, host=(host or '')[:500], policy_hashes=dict(policy or {}))
     try:
         verdict, _ = TriageVerdict.objects.get_or_create(kind=kind, signature=signature, defaults={**fields, 'model': model[:128]})
     except IntegrityError:
@@ -2006,6 +2091,39 @@ def _released(row, classification, held):
         return False
     was_held = row.status == 'pending' or row.classification == 'needs_validation'
     return was_held and classification not in ('needs_validation', *CLOSING)
+
+
+def share_siblings_on():
+    import os
+    return os.environ.get('CVENGINE_TRIAGE_SHARE_SIBLINGS', '').strip().lower() not in ('off', '0', 'false', 'no')
+
+
+def sibling_verdict(kind, group, matches):
+    """A model answer this group of scanner findings may take instead of asking again: one reached in the last ``TWIN_WINDOW`` for a finding of
+    the same project and kind on ANOTHER host with the same asset evidence (``evidence_key``: the template or module, its matcher, rating and what
+    it extracted; never the host or the path and text its prompt showed), that does not close or lower (``CLOSING``: a closing answer is still
+    reached on each host's own evidence) and that every row of the group may take (``answer_reusable``). One indexed read
+    (``triage_proj_kind_evkey_idx``). None when there is none, when a row asked for a fresh review, and for a CVE match: its question is the
+    host's own context by design (``bind_host_text``, ``attach_host_context``), so a host whose context changed is asked again, never handed
+    another host's answer. The same host is never its own sibling either: a new signature there means what the model would be shown changed."""
+    from cveFeed.models import Triage, TriageVerdict
+    if not share_siblings_on() or kind == 'cve_match':
+        return None
+    row, d = group[0]
+    key = d.get('evidence_key') or row.evidence_key
+    if not key or any(r.review_nonce for r, _ in group):
+        return None
+    found = (Triage.objects.filter(project_id=row.project_id, kind=kind, evidence_key=key, status='triaged', verdict__isnull=False,
+                                   verdict__invalid_output=False, verdict__created_at__gte=timezone.now() - TWIN_WINDOW)
+             .exclude(host__in={r.host for r, _ in group}).exclude(verdict__classification__in=CLOSING).exclude(verdict__model__startswith='deterministic')
+             .order_by('-verdict__created_at').values_list('verdict_id', flat=True).first())
+    verdict = TriageVerdict.objects.filter(pk=found).first() if found else None
+    if verdict is None:
+        return None
+    for r, rd in group:
+        if not answer_reusable(verdict, r, rd, matches.get(r.match_id) if r.match_id else None):
+            return None
+    return verdict
 
 
 def _apply(verdict, group, released=None, asked=None):
@@ -2415,7 +2533,8 @@ def _triage_answer(job, text):
         settle_validations(job, 'failed')
         return None
     outcome = apply_rules(ctx['finding_kind'], ctx['facts'], parsed)
-    verdict = _save_answer(claim, ctx['kind'], ctx['signature'], outcome, _job_model(job), tuple(ctx['origin'])) if claim else None
+    verdict = _save_answer(claim, ctx['kind'], ctx['signature'], outcome, _job_model(job), tuple(ctx['origin']),
+                           policy=ctx.get('policy')) if claim else None
     if verdict is None:
         return None  # the claim was given up meanwhile: the rows stay pending and the sweep asks again
     released = []
@@ -2570,9 +2689,17 @@ def run_triage(pairs, provider=False, scan_id=None):
                                                                                     bool(group[0][1]['facts'].get('runtime_unknown')),
                                                                                     bool(group[0][1]['facts'].get('bundled_inferred')),
                                                                                     bool(group[0][1]['facts'].get('range_read')),
-                                                                                    bool(group[0][1]['facts'].get('windows_patch_unknown'))),
+                                                                                    bool(group[0][1]['facts'].get('windows_patch_unknown')),
+                                                                                    bool(group[0][1]['facts'].get(match_policy.UNVERSIONED_FLAG))),
                                                   'deterministic-policy',
                                                   (group[0][0].project_id, group[0][0].host))
+        if verdict is None and info_template(group[0][1]):
+            # an informational template: decided by rule, once for every host (no provider call, no budget)
+            verdict = known[key] = _store_verdict(key[0], key[1], info_template_outcome(), 'deterministic-policy',
+                                                  (group[0][0].project_id, group[0][0].host))
+        if verdict is None:
+            # the same asset evidence was already answered on another host of the project: its answer is copied, not asked again
+            verdict = sibling_verdict(key[0], group, matches)
         if verdict is not None:
             stats['cached'] += len(group)
             applied += _apply(verdict, group, released)

@@ -15,9 +15,22 @@ class Org(models.Model):
 	slug = models.SlugField(unique=True)
 	require_mfa = models.BooleanField(default=False)
 	created_at = models.DateTimeField(auto_now_add=True)
+	# Set when an administrator deletes the organization: a background job (cveFeed.tenant_delete) then removes its projects and
+	# everything under them in small batches, and the row itself last. Administration lists it as being deleted until then.
+	deleting_at = models.DateTimeField(null=True, blank=True)
 
 	def __str__(self):
 		return self.name
+
+
+class LiveProjectManager(models.Manager):
+	"""``Project.objects``: the projects that are not being deleted. A project an administrator deleted disappears at once from every list,
+	picker, page and Sentinel scope that reads projects through it, so nothing new is scanned or shown for it, while the background job
+	(cveFeed.tenant_delete) removes its rows. ``Project.all_objects`` (and Django's base manager, which related lookups and deletes use)
+	still reads every row."""
+
+	def get_queryset(self):
+		return super().get_queryset().filter(deleting_at__isnull=True)
 
 
 class Project(models.Model):
@@ -26,6 +39,11 @@ class Project(models.Model):
 	slug = models.SlugField(unique=True)
 	insert_date = models.DateTimeField()
 	org = models.ForeignKey(Org, on_delete=models.SET_NULL, null=True, blank=True, related_name='projects')
+	# Set when an administrator deletes the project (or its organization): see LiveProjectManager and cveFeed.tenant_delete
+	deleting_at = models.DateTimeField(null=True, blank=True)
+
+	objects = LiveProjectManager()
+	all_objects = models.Manager()
 
 	def __str__(self):
 		return self.slug
@@ -84,6 +102,10 @@ class AIProviderSettings(models.Model):
 	# The AI money budget in USD (cveFeed/ai_budget.py). NULL = not set here: CVENGINE_AI_MONTHLY_BUDGET_USD / _DAILY_ then apply, else no limit.
 	monthly_budget_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
 	daily_budget_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+	# percent of the daily dollars and of each AI hand-out reserved for writing checks (cveFeed.ai_budget.check_share); empty: the .env value, else 15
+	check_writing_share = models.PositiveSmallIntegerField(null=True, blank=True)
+	# CVE product names the model is asked to map a day (cveFeed.alias_author, docs/ALIAS-AUTHOR.md); 0 turns the name mapping author off
+	alias_names_per_day = models.PositiveIntegerField(default=300, db_default=300)
 	verified_at = models.DateTimeField(null=True, blank=True)
 	verified_provider = models.CharField(max_length=32, blank=True, default='')
 	verified_model = models.CharField(max_length=200, blank=True, default='')
@@ -145,6 +167,7 @@ class UserProfile(models.Model):
 	mfa_last_step = models.BigIntegerField(default=0)  # last accepted TOTP step, blocks code replay
 	onboarded = models.BooleanField(default=False)  # finished the first-run wizard
 	must_change_password = models.BooleanField(default=False)  # set when an admin issued a temporary password
+	nudges = models.JSONField(default=dict, blank=True, db_default={})  # gentle reminders' per-person state, e.g. cveFeed.wp_token_nudge
 
 	def __str__(self):
 		return f'profile of {self.user}'

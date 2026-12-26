@@ -14,6 +14,7 @@ a scanner runs templates with code templates disabled, a timeout, and a rate lim
 against hosts already in the inventory.
 """
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -72,8 +73,8 @@ SYSTEM_PROMPT = ai_prompts.compose('template_generation',
     "version or a safe response marker with matchers (never exploit, never write or "
     "delete data, no code/javascript/headless/file protocols, no interactsh). Requests may "
     "target only the scanned host: http paths must be {{BaseURL}} or {{BaseURL}}/path; network checks may only read banners without sending inputs. Network hosts "
-    "must be {{Hostname}} or {{Host}}; never include any other URL or hostname, and no "
-    "redirects. " + sentinel_rules() + UNTRUSTED_NOTICE)
+    "must be {{Hostname}} or {{Host}}; no other URL or host. No redirects, host-redirects, max-redirects key, even false; "
+    "no port or read key in network blocks. " + sentinel_rules() + UNTRUSTED_NOTICE)
 
 
 def _clean_value(value, limit, depth=0):
@@ -904,6 +905,9 @@ def _run_on_scanner(path, hosts, project):
         entry, problem = installed_approval(relative)
         if problem:
             return _not_tested(hosts, problem)
+        from cveFeed import refused_templates
+        if refused_templates.refused(entry.get("sha256")):  # the Sentinels refuse this file for its content: another host is refused the same way
+            return _not_tested(hosts, "not tested: " + refused_templates.SKIP_REASON)
         outcomes, text = sentinel_dispatch.try_installed_template_test(relative, entry["sha256"], hosts, project)
         if not text:  # a hit cannot be read without the text that ran (a version check is not a confirmation): not tested, it stays due
             outcomes = [{"host": o.get("host"), "vulnerable": False, "output": "",
@@ -1036,6 +1040,9 @@ def _generation_lease(cve):
     last = recent.order_by('-created_at').first()
     if last is not None:
         raise TemplateBudgetExceeded(f'an AI check for {cve.cve_id} was already attempted on {last.created_at:%Y-%m-%d} ({last.status})')
+    held = fixture_hold_reason(cve)
+    if held:
+        raise TemplateBudgetExceeded(held)
     from cveFeed.models import AIJob
     asked = AIJob.objects.filter(kind='template_generation', created_at__gte=now - datetime.timedelta(days=1), status__in=AIJob.OPEN).count()
     # a person's or agent's revision (``supersedes`` set) asked the AI to write nothing: it is not part of the generation budget
@@ -1063,13 +1070,17 @@ def generate_template(cve, project=None, candidate_only=True):
     from django.core.cache import cache
     from agentapi import sentinel_dispatch
     from cveFeed import activity, ai_jobs
+    skip = skip_draft_reason(cve)  # every caller (auto fire, a validation request, a host action) is held to the same rule
+    if skip:
+        raise TemplateBudgetExceeded(skip)
     key = _generation_lease(cve)
     try:
         sentinel_dispatch.nuclei_validate_ready(project, cve=cve)  # raises ScannerUnavailable before the AI is asked for a template nothing could check
         # the reply is a template, whose literal values (a JWT in a header, a Basic credential, a PEM header matcher) must survive: only the
         # prompt is masked
         job = ai_jobs.enqueue('template_generation', 'template_generation', system=SYSTEM_PROMPT, parts=prompt_parts(cve_info_for(cve)),
-                              options={'redact_reply': False}, context={'cve': cve.pk, 'project': project}, project=project,
+                              options={'redact_reply': False}, context={'cve': cve.pk, 'project': project, 'input_hash': draft_input_hash(cve)},
+                              project=project,
                               dedupe=f'template:{cve.pk}', priority=7)
         activity.log('write_check', f'Asked the AI reviewer container to write a nuclei check for {cve.cve_id}', project=project,
                      cve_id=cve.cve_id)
@@ -1117,11 +1128,102 @@ def _repair_room():
 
 def gate_problem(text, cve_id):
     """Why a draft fails the deterministic gate, or '': the static check, then the allowlist a Sentinel applies to every check it runs
-    (``cveFeed.check_allowlist``, the same rules). Both are pure, so the same text always fails them the same way."""
+    (``cveFeed.check_allowlist``, the same rules), then the own-target rule the validator applies later (``validation.own_target_problem``: a
+    network check that names a port of its own). All are pure, so the same text always fails them the same way, and a draft that would only fail
+    the last one later is sent back for its one repair now, with that reason, instead of being stored invalid."""
     ok, reason = static_check(text, expected_cve_id=cve_id)
     if not ok:
         return f"static check: {reason}"
-    return check_allowlist.allowlist_problem(text)
+    from cveFeed.validation import own_target_problem
+    return check_allowlist.allowlist_problem(text) or own_target_problem(text)
+
+
+# --- the deterministic clean-up of a draft, before the gate ------------------------------------------------------------------------------
+# Writers keep adding two keys that change nothing: ``redirects: false`` (and ``host-redirects: false``, ``max-redirects: 0``), the nuclei
+# default, and a network block's ``read: true`` or ``read: <bytes>``, which nuclei spells ``read-size`` on the block. The gate refuses both
+# keys whatever their value (22 of 28 drafts on one server died on the first). ``normalize_draft`` takes them out before the gate, and only
+# when the result is provably the same check: it edits whole lines, parses the result, and keeps it only when the parsed document equals the
+# original with exactly those keys removed or renamed. Anything else (a redirects: true, a key inside a list item's first line, a value it
+# does not know) is left for the gate to refuse, so the gate itself is unchanged and never loosened.
+_NOOP_REDIRECTS = {"redirects": (False,), "host-redirects": (False,), "max-redirects": (0,)}
+_REDIRECT_LINE = re.compile(r"^[ \t]+(redirects|host-redirects|max-redirects)[ \t]*:[ \t]*(?:false|0)[ \t]*(?:#.*)?$", re.I)
+_READ_LINE = re.compile(r"^([ \t]+)read[ \t]*:[ \t]*(true|\d{1,5})[ \t]*(?:#.*)?$", re.I)
+DEFAULT_READ_SIZE = 1024
+
+
+def _expected_clean(doc):
+    """``(document, notes)``: ``doc`` with the no-op keys taken out (see above), or ``(None, [])`` when there is nothing to take out."""
+    import copy
+    out, notes = copy.deepcopy(doc), []
+    for proto in ("http", "requests"):
+        for block in out.get(proto) or []:
+            if not isinstance(block, dict):
+                continue
+            for key, noop in _NOOP_REDIRECTS.items():
+                if key in block and any(block[key] is v or (type(block[key]) is type(v) and block[key] == v) for v in noop):
+                    del block[key]
+                    notes.append(f"removed {key}: {str(noop[0]).lower()} (the default)")
+    for proto in ("network", "tcp"):
+        for block in out.get(proto) or []:
+            if not isinstance(block, dict) or "read" not in block:
+                continue
+            value = block["read"]
+            if value is True or (type(value) is int and 0 < value <= 65536):
+                del block["read"]
+                if "read-size" not in block:
+                    block["read-size"] = DEFAULT_READ_SIZE if value is True else value
+                notes.append(f"wrote read: {str(value).lower()} as read-size")
+    return (out, notes) if notes else (None, [])
+
+
+def normalize_draft(text):
+    """``(text, notes)``: ``text`` with the no-op keys the gate refuses taken out, when that is provably the same check (see above); else
+    ``(text, [])`` unchanged. Pure."""
+    try:
+        doc = load_template(text) if text else None
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return text, []
+    if not isinstance(doc, dict):
+        return text, []
+    expected, notes = _expected_clean(doc)
+    if expected is None:
+        return text, []
+    sized = {"read-size" in block for proto in ("network", "tcp") for block in doc.get(proto) or [] if isinstance(block, dict) and "read" in block}
+    if len(sized) > 1:
+        return text, []  # one block with a read-size and one without: no single line edit says which is which
+    drop_read = sized == {True}  # the block states its read-size already: the read line goes, nothing is written in its place
+    lines, out = text.split("\n"), []
+    for line in lines:
+        if _REDIRECT_LINE.match(line):
+            continue
+        read = _READ_LINE.match(line)
+        if read:
+            if not drop_read:
+                value = read.group(2).lower()
+                out.append(f"{read.group(1)}read-size: {DEFAULT_READ_SIZE if value == 'true' else int(value)}")
+            continue
+        out.append(line)
+    candidate = "\n".join(out)
+    try:
+        again = load_template(candidate)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return text, []
+    if again != expected or check_allowlist.yaml_problem(candidate):  # an edit inside a list item, a duplicate key, anything not exactly the
+        return text, []                                                    # intended change: left as written
+    return candidate, notes
+
+
+def repair_hint(reason):
+    """A plain instruction for the one repair request, from the gate's reason: a writer told only \"forbidden key 'redirects'\" tends to answer
+    with ``redirects: false``, which the gate refuses the same way."""
+    reason = str(reason or "")
+    found = re.search(r"forbidden key '([^']{1,40})'|not on the allowlist: '([^']{1,40})'", reason)
+    if found:
+        key = found.group(1) or found.group(2)
+        return f"Delete the {key} key itself: the gate refuses the key whatever its value, false included."
+    if "port" in reason:
+        return "Name no port: no port key, and no :port after {{Hostname}}; the check reads only the port it is run against."
+    return ""
 
 
 def repair_parts(parts, reply, reason):
@@ -1130,7 +1232,8 @@ def repair_parts(parts, reply, reason):
     return [*parts,
             {"text": "\nYour previous template was REJECTED by the safety gate, for the reason in the REJECTION block. Write the template again, "
                      "fixing that, and keep every rule above. Output ONLY one YAML document, no prose."},
-            {"fence": "REJECTION", "data": {"reason": str(reason)[:600], "rejected_template": str(reply)[:MAX_TEMPLATE_BYTES]}}]
+            {"fence": "REJECTION", "data": {"reason": str(reason)[:600], "how_to_fix": repair_hint(reason),
+                                            "rejected_template": str(reply)[:MAX_TEMPLATE_BYTES]}}]
 
 
 def job_answer(job, text):
@@ -1146,14 +1249,17 @@ def job_answer(job, text):
     if cve is None:
         return None
     project = job.context.get('project')
-    text = extract_yaml(text)
+    text, cleaned = normalize_draft(extract_yaml(text))
+    if cleaned:
+        activity.log('write_check', f'The AI-written check for {cve.cve_id} was cleaned before the safety gate: {"; ".join(cleaned)[:200]}',
+                     project=project, cve_id=cve.cve_id)
     problem = gate_problem(text, cve.cve_id)
     if problem and job.attempt == 1 and _repair_room():
         activity.log('write_check', f'The AI-written check for {cve.cve_id} failed the safety gate ({plain_reason(problem, limit=200)}); '
                      'it was sent back to the AI once to fix it', project=project, cve_id=cve.cve_id)
         return ai_jobs.Retry('template_generation', repair_parts(job.packet.get('parts') or [], text, problem))
     ok, reason = static_check(text, expected_cve_id=cve.cve_id)
-    tmpl = GeneratedTemplate(cve_entry=cve, yaml=text, ai_model=_job_model(job)[:128],
+    tmpl = GeneratedTemplate(cve_entry=cve, yaml=text, ai_model=_job_model(job)[:128], input_hash=str(job.context.get('input_hash') or '')[:16],
                              template_id=(load_template(text) or {}).get("id", "") if ok else "")
     if not ok:
         tmpl.status, tmpl.validation_output = GeneratedTemplate.STATUS_INVALID, f"static check: {reason}"
@@ -1198,6 +1304,7 @@ def job_failure(job, category, detail):
     if cve is not None:
         why = f'the AI provider call failed ({category}); no template was written'
         GeneratedTemplate.objects.create(cve_entry=cve, yaml='', status=GeneratedTemplate.STATUS_INVALID, ai_model=_job_model(job)[:128],
+                                         input_hash=str(job.context.get('input_hash') or '')[:16],
                                          validation_output=why, validation_reason=why, validated_at=timezone.now())
 
 
@@ -1446,6 +1553,88 @@ def stored_hit(project_id, host, cve_id, template_ids, match_ids):
     return None
 
 
+NOT_REMOTE_REASON = ("no check from outside can decide it: the flaw is reached on the host itself, so its patch level there decides, and no AI "
+                     "check is written")
+
+
+def not_remote_reason(cve):
+    """Why no AI scan template is worth writing for ``cve``, or ''. A CVE marked local only, or whose detection record says no check from outside
+    decides it and whose attack vector is local or physical (``detection.validation_profile``), has nothing a template could read over the
+    network: every such draft ended at its fixture (the CVE data does not say what an affected host shows) after spending the day's budget."""
+    if getattr(cve, 'local_only', False):
+        return NOT_REMOTE_REASON
+    row = getattr(cve, 'detection', None)
+    strategy = (row.strategy if row is not None else None) or {}
+    profile = strategy.get('validation') if isinstance(strategy, dict) else None
+    if isinstance(profile, dict) and profile.get('remote_determinable') == 'no' and profile.get('attack_vector') in ('local', 'physical'):
+        return NOT_REMOTE_REASON
+    return ''
+
+
+BANNER_ONLY_REASON = ('no template needed: a version match is the check, because its detection record reads only a version a banner shows '
+                      'and no request whose answer an affected host changes')
+
+
+def banner_only_reason(cve):
+    """Why no AI scan template is drafted for ``cve`` because a version match is its check (``detection.banner_only``), or ''. Drafts for
+    such CVEs never passed their fixture, so the small daily draft budget goes to CVEs a template can test."""
+    from cveFeed.detection import banner_only
+    row = getattr(cve, 'detection', None)
+    return BANNER_ONLY_REASON if row is not None and banner_only(row.strategy) else ''
+
+
+NO_RECORD_REASON = ('no template drafted yet: the CVE has no detection record, and a draft is asked only once its record says a check from '
+                    'outside can decide it')
+UNDECIDED_REASON = ('no template needed: a version match is the check, because its detection record names no request or template whose '
+                    'answer an affected host changes, so the CVE data does not say what an affected host shows')
+
+
+def undecided_reason(cve):
+    """Why no AI scan template is drafted for ``cve`` because its detection record does not say a check from outside can decide it
+    (``detection.draft_decidable``), or ''. Of the drafts measured for such CVEs none passed: each ended at its fixture."""
+    from cveFeed.detection import draft_decidable
+    row = getattr(cve, 'detection', None)
+    if row is None:
+        return NO_RECORD_REASON
+    return '' if draft_decidable(row.strategy) else UNDECIDED_REASON
+
+
+def skip_draft_reason(cve):
+    """Why no AI draft is worth asking for ``cve`` (no check from outside, a version match is the check, or no record says a check from outside
+    decides it), or ''."""
+    return not_remote_reason(cve) or banner_only_reason(cve) or undecided_reason(cve)
+
+
+# The reason ``templatevalidate`` gives a draft whose fixture the AI could not write from the CVE data. Asking again for the same CVE data gets
+# the same answer, so such a CVE is not asked again until its detection record or its CVE data (text, ranges, references) changes.
+FIXTURE_UNKNOWN_REASON = 'the CVE data does not say what an affected host shows, so the check cannot be tested'
+# parts of a detection record that change with no change in what it says about a host
+_HASH_SKIP = ('revision_note',)
+
+
+def draft_input_hash(cve):
+    """A short hash of what a draft and its fixture are written from: the CVE data the AI sees (``cve_info_for``: title, text, CVSS, affected
+    ranges, references) and the CVE's detection record. Stored on each draft (``GeneratedTemplate.input_hash``)."""
+    row = getattr(cve, 'detection', None)
+    strategy = row.strategy if row is not None and isinstance(row.strategy, dict) else {}
+    record = {k: v for k, v in strategy.items() if k not in _HASH_SKIP}
+    blob = json.dumps({'cve': cve_info_for(cve), 'record': record}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def fixture_hold_reason(cve, input_hash=None):
+    """Why ``cve`` is not asked for a draft again, or '': an earlier draft was refused because the CVE data does not say what an affected host
+    shows (``FIXTURE_UNKNOWN_REASON``) and the CVE data and record are the same as then (``draft_input_hash``). A draft stored before the hash was
+    kept has none and holds nothing beyond the usual ``TEMPLATE_GEN_CVE_DAYS``."""
+    from cveFeed.models import GeneratedTemplate
+    refused = (GeneratedTemplate.objects.filter(cve_entry=cve, status=GeneratedTemplate.STATUS_INVALID, validation_reason=FIXTURE_UNKNOWN_REASON)
+               .exclude(input_hash='').order_by('-created_at', '-id').values_list('input_hash', 'created_at').first())
+    if refused is None or refused[0] != (input_hash or draft_input_hash(cve)):
+        return ''
+    return (f'the AI check drafted for {cve.cve_id} on {refused[1]:%Y-%m-%d} was refused because the CVE data does not say what an affected '
+            'host shows; it is asked again when the CVE data, its references or its detection record change')
+
+
 def run_cve_tests(cve, hosts, ai=False, project=None):
     """Stage 7: test with a policy-approved installed template, or (``ai``) ask for an unrun draft.
 
@@ -1463,6 +1652,18 @@ def run_cve_tests(cve, hosts, ai=False, project=None):
     else:
         if not ai:
             return {"source": "none", "template": "", "results": [], "reason": reason or "no AI provider configured"}
+        local = not_remote_reason(cve)
+        if local:  # a draft could only be refused at its fixture: the CVE data cannot say what an affected host shows from outside
+            activity.log('write_check', f'Not writing a nuclei check for {cve.cve_id}: {local}', project=project, cve_id=cve.cve_id)
+            return {"source": "none", "template": "", "results": [], "reason": local, "not_remote": True}
+        banner = banner_only_reason(cve)
+        if banner:  # a version read is all the record names: a draft would be refused at its fixture the same way
+            activity.log('write_check', f'Not writing a nuclei check for {cve.cve_id}: {banner}', project=project, cve_id=cve.cve_id)
+            return {"source": "none", "template": "", "results": [], "reason": banner, "banner_only": True}
+        undecided = undecided_reason(cve)
+        if undecided:  # no record yet, or it names nothing a template can be tested on: a later pass asks once the record says so
+            activity.log('write_check', f'Not writing a nuclei check for {cve.cve_id}: {undecided}', project=project, cve_id=cve.cve_id)
+            return {"source": "none", "template": "", "results": [], "reason": undecided, "undecided": True}
         try:
             job = generate_template(cve, project=project, candidate_only=True)
         except (TemplateBudgetExceeded, ScannerUnavailable) as exc:

@@ -23,7 +23,7 @@ x-app-hardening: &app-hardening
 services:
   db:
     restart: always
-    image: "postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+    image: "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
     # Every worker task holds a database connection while it runs (gevent greenlets, no pooling), and the discovery worker alone may run up to 32
     # at once: PostgreSQL's default of 100 connections is too few. An update recreates this container once when this line changes (scripts/update.sh).
     # The memory settings default to what this file always used (work_mem 4MB and no preloaded library are PostgreSQL's own defaults); a bigger host
@@ -66,7 +66,7 @@ services:
 
   redis:
     restart: always
-    image: "redis:alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483"
+    image: "redis:alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2"
     hostname: redis
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
@@ -84,6 +84,8 @@ services:
   ownership:
     build:  # the same image as web (cvengine/web:latest), built with it
       context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     image: cvengine/web:latest
     entrypoint: /usr/src/app/ownership.sh
     user: "0:0"
@@ -122,6 +124,8 @@ services:
   migrate:
     build:  # the same image as web (cvengine/web:latest), built with it
       context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     image: cvengine/web:latest
     entrypoint: /usr/src/app/migrate-entrypoint.sh
     restart: "no"
@@ -165,6 +169,8 @@ services:
       - "host.docker.internal:host-gateway"  # lets "localhost" in Settings > AI model mean this server (see cvengine/ai_providers.py reachable_url)
     build:
       context: ./web  # the Sentinel library is the commit web/requirements.txt pins (web/Dockerfile)
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     restart: always
     <<: *app-hardening
     # An init process (tini) as PID 1 reaps the scanners' children and passes SIGTERM on to the entrypoint, which turns it into a warm shutdown of
@@ -230,7 +236,10 @@ services:
   celery-beat:
     mem_limit: "${BEAT_MEM_LIMIT:-512m}"  # container ceiling; heavy scanner jobs queue inside it (cvengine/resources.py)
     restart: always
-    build: ./web
+    build:
+      context: ./web
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     <<: *app-hardening
     entrypoint: /usr/src/app/beat-entrypoint.sh
     command: celery -A cvengine beat -l INFO --scheduler cveFeed.scan_control:PauseAwareScheduler
@@ -279,6 +288,8 @@ services:
       - "host.docker.internal:host-gateway"  # lets "localhost" in Settings > AI model mean this server (see cvengine/ai_providers.py reachable_url)
     build:
       context: ./web  # the Sentinel library is the commit web/requirements.txt pins (web/Dockerfile)
+      additional_contexts:
+        reviewer: ./reviewer  # the AI reviewer package, which manage.py ai_compare imports (web/Dockerfile)
     <<: *app-hardening
     entrypoint: /usr/src/app/entrypoint.sh
     # GUNICORN_WORKERS is pinned below (not read from .env): the lockout counters are in the shared Redis cache, so two workers is safe,
@@ -341,7 +352,7 @@ services:
 
   proxy:
     restart: always
-    image: nginx:alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     # A stock image is only as new as the day it was first pulled. The update scripts pull it before they build, while nothing is stopped, and
     # keep the image on the host when the registry cannot be reached: `pull_policy: always` made the pull part of `up`, which runs after the
     # database migration, so a registry outage failed an update that was otherwise done and an offline host could never update.
@@ -396,7 +407,7 @@ services:
     profiles: ["tailscale"]
     # Pinned on purpose: this container sits inside the scanner's namespace. To update, change the tag (releases and the security
     # bulletins are at https://tailscale.com/security-bulletins) or set TAILSCALE_IMAGE in .env, then `docker compose up -d tailscale`.
-    image: "${TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.7}"
+    image: "${TAILSCALE_IMAGE:-tailscale/tailscale:v1.106.6}"
     restart: always
     network_mode: "service:scanner"
     depends_on:
@@ -459,7 +470,7 @@ services:
   # else of the stack (not PostgreSQL, not Redis). The Tailscale sidecar joins this container's namespace, and the host network and macvlan overlays
   # (docker-compose.hostnet.yml, docker-compose.macvlan.yml) move this container, not celery. Nothing connects to it.
   scanner:
-    image: "${CVENGINE_SCANNER_IMAGE:-${CVENGINE_SCANNER_ROLLBACK_IMAGE:-ghcr.io/hevnsnt/cvengine-sentinel@sha256:70868117b4f9ae4276fe329af7d165c0a1ab9b5c66deee2cb06b8b29a5f054b7}}"
+    image: "${CVENGINE_SCANNER_IMAGE:-${CVENGINE_SCANNER_ROLLBACK_IMAGE:-ghcr.io/hevnsnt/cvengine-sentinel@sha256:b7c1e6be086010d8b1cfc7122cec4026446815ca49df5cf22960ac3d9ce246d6}}"
     pull_policy: "${CVENGINE_SCANNER_PULL_POLICY:-missing}"
     restart: unless-stopped
     init: true

@@ -1,6 +1,7 @@
 // The CVE catalog page (/cve/cves/): search the whole catalog by id or technology, fifty rows a page, and open one CVE in a drawer with
 // its summary, CVSS, affected ranges, references and the hosts of yours it matches. The address keeps the search (?q=, severity, kev,
 // page) and the open CVE (?id=), so a link shows the same thing. DOM is built with textContent only.
+import { apiErrorText } from "/staticfiles/cve/api-error.js";
 import { emptyState, el } from "/staticfiles/cve/ui.js";
 import { fmtDay } from "/staticfiles/cve/prefs.js";
 import { cveHref, hostHref } from "/staticfiles/cve/links.js";
@@ -30,7 +31,7 @@ async function getJson(url, signal) {
   } catch (_) {
     /* not JSON */
   }
-  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(apiErrorText(data, res.status)), { status: res.status });
   return data;
 }
 
@@ -41,7 +42,7 @@ function remember(push) {
 
 const flags = (c) => {
   const out = [];
-  if (c.kev) out.push(el("span", "badge critical", "KEV", { title: "Listed in CISA's Known Exploited Vulnerabilities" }));
+  if (c.kev) out.push(el("span", "badge critical", "Known exploited", { title: "Listed as exploited in the wild by a known exploited list (CISA, VulnCheck KEV or ENISA EUVD)" }));
   if (c.exploit_db) out.push(el("span", "badge high", "Exploit", { title: "A public exploit is known" }));
   if (c.epss) out.push(el("span", "badge medium", epssText(c.epss_score), { title: "FIRST EPSS: likely to be exploited in the next 30 days" }));
   return out;
@@ -157,6 +158,35 @@ const section = (title, ...kids) => {
   return s;
 };
 
+// How cvENGINE checks this CVE (cve_explorer.coverage): a visible state, so a CVE no check from outside can decide never reads as a silent zero.
+const COVERAGE_TITLE = {
+  check: "Checked by an approved check",
+  decidable: "Decidable from outside",
+  outside_limit: "Cannot be decided from outside",
+  unknown: "Not assessed yet",
+};
+
+function coverageView(c) {
+  const kids = [el("p", `cvx-cov ${c.state}`, null)];
+  kids[0].append(el("b", "", COVERAGE_TITLE[c.state] || c.state), document.createTextNode(` ${c.why || ""}`));
+  if (c.written_by) kids.push(el("p", "note", c.written_by));
+  if (c.name_mapping) kids.push(el("p", "note", c.name_mapping));
+  if (c.hosts_note) kids.push(el("p", "note", c.hosts_note));
+  if (c.needs && c.needs.length) {
+    const ul = el("ul", "cvx-needs");
+    c.needs.forEach((n) => ul.append(el("li", "", n)));
+    kids.push(ul);
+  }
+  if (c.no_template) kids.push(el("p", "note", c.no_template));
+  if (c.drafted) {
+    const when = c.drafted.at ? ` on ${fmtDay(c.drafted.at)}` : "";
+    kids.push(el("p", "note", `Last AI-written check${when}: ${c.drafted.status}${c.drafted.reason ? ` (${c.drafted.reason})` : ""}.`));
+  } else if (c.draft_note) {
+    kids.push(el("p", "note", c.draft_note));
+  }
+  return section("How cvENGINE checks it", ...kids);
+}
+
 function detailView(d) {
   const box = el("div");
   const head = el("div", "cvx-dtop");
@@ -177,7 +207,7 @@ function detailView(d) {
   fact("CVSS", d.cvss != null ? String(d.cvss) : "Not scored");
   if (d.cvss_vector) fact("Vector", d.cvss_vector);
   fact("EPSS", typeof d.epss_score === "number" ? `${(d.epss_score * 100).toFixed(1)}%${typeof d.epss_percentile === "number" ? ` (top ${Math.max(0.1, (1 - d.epss_percentile) * 100).toFixed(1)}%)` : ""}` : d.epss ? "Above 10%" : "Below 10% or unknown");
-  fact("KEV", d.kev ? "Known exploited" : "Not listed");
+  fact("Known exploited", d.kev ? "Yes" : "Not listed");
   fact("Published", d.published_at ? fmtDay(d.published_at) : "Not yet");
   box.append(section("Scores", facts));
   const affected = el("ul", "cvx-affected");
@@ -189,6 +219,7 @@ function detailView(d) {
     affected.append(li);
   });
   box.append(section("Affected", d.affected.length ? affected : el("p", "note", "The record names no affected product yet.")));
+  if (d.coverage) box.append(coverageView(d.coverage));
   const hosts = el("ul", "cvx-hosts");
   d.hosts.forEach((h) => {
     const li = el("li", "", null, { "data-heat": h.heat });

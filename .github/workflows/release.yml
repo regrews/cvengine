@@ -1,7 +1,7 @@
 name: 🏷️ Release
 
 # Two ways to cut a release:
-#  - push a tag such as v1.0 (publishes a GitHub release from that version's CHANGELOG.md section; a patch such as v1.0.1 keeps the v1.0 notes and adds its own at the end), or
+#  - push a tag such as v1.0 (publishes a GitHub release from that version's CHANGELOG.md section; a patch such as v1.0.1 keeps the v1.0 notes and adds its own at the end, and a four-part v1.0.1.1 keeps the v1.0.1 notes the same way), or
 #  - run this workflow manually (Actions tab / workflow_dispatch): it creates the tag from master's web/.version
 #    (or the tag you type) and then publishes. The manual path exists because a cloud session cannot push tags.
 # Either way, the images job then builds and pushes the release's application and reviewer images (release-images.yml).
@@ -41,7 +41,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: 📥 Checkout  # zizmor: ignore[artipacked] the token is kept in .git/config on purpose: this job pushes the release tag with it
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: 🔭 Every pinned tool is at its newest release
         env:

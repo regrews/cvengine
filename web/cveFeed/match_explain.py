@@ -383,8 +383,17 @@ def _runtime_assessment(match):
         why = (f'What an outside check could not see: which {label} release this host runs. The application on it runs on {label}, but nothing '
                'that answers from outside stated the exact release' + (f'; what is known: {", ".join(known)}' if known else '') + '.'
                + (f' {note[:1].upper() + note[1:]}.' if note else '')
-               + f' Whether {cve_id} applies depends only on that release, which the host owner can read in a minute with the commands below. '
-               'Not confirmed, and it never raises the host\'s heat on its own.')
+               + f' Whether {cve_id} applies depends only on that release, which the host owner can read in a minute with the commands below. ')
+        if ev.get('no_update_listed'):
+            release = _plain(ev.get('windows_release'), 60) or 'this Windows release'
+            why += (f'Not confirmed. Microsoft lists no update for {release}, so no installed update clears this host: it stays exposed while '
+                    'legacy path handling is on, and the release is the thing to change.')
+        elif ev.get('patch_level_unknown'):
+            why += ('Not confirmed. Because the line is read and only the patch level is not, a CVE known to be exploited or with a public exploit shows '
+                    'as likely on this host until its update history shows the fix: compare the installed updates (Get-HotFix) with the update '
+                    'Microsoft\'s Security Update Guide names for its Windows release, then close the match as fixed, quoting it.')
+        else:
+            why += 'Not confirmed, and it never raises the host\'s heat on its own.'
         return 'runtime_unknown', NOT_CONFIRMED, why
     reading = _plain(ev.get('reading'), 120)
     return ('runtime_version', NOT_CONFIRMED, f'The host stated its {label} release{": " + reading if reading else ""}. That is a version, not a '
@@ -425,9 +434,9 @@ WINDOWS_COMMANDS = (
      'Microsoft\'s Security Update Guide entry for the CVE names the KB that fixes it on this release: if that KB, or a later cumulative update, is '
      'listed, the fix is installed.'),
 )
-ESU_COMMAND = ('On a release past its end of support, see whether an Extended Security Updates licence is active (it lists every licence; look '
+ESU_COMMAND = ('On a release past its end of support, see whether an Extended Security Updates license is active (it lists every license; look '
                'for "ESU").', r'cscript //nologo %windir%\system32\slmgr.vbs /dlv',
-               'An ESU licence that is licensed means updates after the end of support can be installed; none means they cannot.')
+               'An ESU license that is licensed means updates after the end of support can be installed; none means they cannot.')
 
 
 def windows_steps(fixed='', end_of_support=False):
@@ -443,14 +452,42 @@ def windows_steps(fixed='', end_of_support=False):
     if end_of_support:
         what, command, note = ESU_COMMAND
         steps.append(_step(f'{what} {note}', command, needs=WINDOWS_NEEDS,
-                           outcomes={'affected': 'No ESU licence: no update after the end of support was installed, so the host is affected by '
+                           outcomes={'affected': 'No ESU license: no update after the end of support was installed, so the host is affected by '
                                                  'this CVE. Upgrade to a supported release.',
-                                     'fixed': 'An ESU licence is active: check the revision with the steps above.'}))
+                                     'fixed': 'An ESU license is active: check the revision with the steps above.'}))
     return steps
+
+
+def _httpsys_why(match):
+    """The assessment text of an HTTP.sys candidate (``cveFeed.httpsys``): what was read, which releases it allows, the HTTP/2 exposure."""
+    ev = _ev(match)
+    cve_id = _cve_id(match) or 'this CVE'
+    httpsys = ev.get('httpsys') if isinstance(ev.get('httpsys'), dict) else {}
+    windows = ev.get('windows') if isinstance(ev.get('windows'), dict) else {}
+    names = [_plain(c, 60) for c in (windows.get('candidates') or [])[:4]]
+    fixed = [f"{_plain(f.get('release'), 60)} {_plain(f.get('fixed_build'), 30)}" for f in (ev.get('fixed_builds') or [])[:4] if isinstance(f, dict)]
+    exposure = ev.get('exposure') if isinstance(ev.get('exposure'), dict) else {}
+    why = (f'What an outside check read: {_plain(ev.get("reading"), 220)}. The web server answers through HTTP.sys, the Windows HTTP driver '
+           f'{cve_id} is in. {_plain(httpsys.get("basis"), 200)}'
+           + (f' ({" or ".join(names)})' if names and len(names) > 1 else '')
+           + '. Nothing read from outside states the update revision (the patch level), so whether the update that fixes it is installed is not known.'
+           + (f' The fix is build {"; ".join(fixed)}.' if fixed else ''))
+    if exposure.get('state') == 'exposed':
+        why += (f' Exposure: {_plain(exposure.get("why"), 200)}. The flaw is reached over {_plain(exposure.get("what"), 40)} '
+                f'({_plain(exposure.get("source"), 80)}: "{_plain(exposure.get("quote"), 160)}").')
+    elif exposure:
+        why += (f' The flaw is reached over {_plain(exposure.get("what"), 40)}; whether this host offers it is not known: '
+                f'{_plain(exposure.get("why"), 160)}.')
+    if exposure.get('workaround'):
+        why += ' ' + _plain(exposure.get('workaround'), 400)
+    return why + (' Not confirmed: no request that triggers the flaw is sent, and the match never raises the host\'s heat on its own. The host '
+                  'owner reads the revision in a minute with the commands below.')
 
 
 def _windows_assessment(match):
     ev = _ev(match)
+    if isinstance(ev.get('httpsys'), dict):
+        return 'windows_patch_unknown', NOT_CONFIRMED, _httpsys_why(match)
     cve_id = _cve_id(match) or 'this CVE'
     release = _plain(ev.get('release'), 60) or 'this Windows release'
     build = _plain(ev.get('build'), 20)
@@ -469,6 +506,22 @@ def _windows_assessment(match):
                                                                                  else '') + ': very likely unpatched.' if eos else '')
            + ' Not confirmed, and it never raises the host\'s heat on its own: the host owner reads the revision in a minute with the commands below.')
     return 'windows_patch_unknown', NOT_CONFIRMED, why
+
+
+def _unversioned_assessment(match):
+    """A KEV or critical CVE of a vendor-built product the host shows without a version (correlation._unversioned_rows): likely at most."""
+    ev = _ev(match)
+    cve_id = _cve_id(match) or 'this CVE'
+    seen = _plain(ev.get('seen_as'), 120) or _plain(getattr(match, 'matched_product', ''), 120) or 'the product'
+    mapped = ''
+    if ev.get('name_mapping') == 'ai':
+        product = _plain(getattr(match, 'matched_product', ''), 120) or 'the product the CVE names'
+        mapped = (f' The CVE names {product}; a name mapping written by AI and checked by rules reads {seen} as that product, so the match '
+                  'stands on the name alone.')
+    return ('product_unversioned', NOT_CONFIRMED,
+            f'The host shows {seen}, but nothing it answers from outside states the version, so whether the update that fixes {cve_id} is '
+            'installed is not known.' + mapped + ' It is listed as likely because the CVE is known to be exploited or critical; check the installed '
+            'update against the advisory, then close the match as fixed. Not confirmed, and never an emergency on its own.')
 
 
 def _bundled_assessment(match):
@@ -587,6 +640,8 @@ def _assessment(match, family, key, package):
         return ('nessus_version', NOT_CONFIRMED, f'Nessus plugin "{plugin}" reported this from a version or configuration read, not a direct '
                                                   'test of the flaw. A patched or backported host can still match. Not confirmed: nothing tested '
                                                   'for the flaw itself.')
+    if match.source == 'product':
+        return _unversioned_assessment(match)
     if match.source == 'openvas':
         qod = _qod(ev)
         quality = f' (quality of detection {qod}%)' if qod is not None else ''
@@ -595,7 +650,7 @@ def _assessment(match, family, key, package):
                                                     f'{cve_id} only as a reference. It does not show that {cve_id} applies to this host. '
                                                     'Not confirmed.')
         if ev.get('generic_check'):
-            return ('generic_check', NOT_CONFIRMED, f'The OpenVAS check saw a behaviour{quality}, not the product: it identified no product or '
+            return ('generic_check', NOT_CONFIRMED, f'The OpenVAS check saw a behavior{quality}, not the product: it identified no product or '
                                                     f'version, and the advisories it lists belong to several vendors. It does not show that {cve_id} '
                                                     'applies to this host. Not confirmed.')
         if match.template_result == 'vulnerable':
@@ -646,7 +701,7 @@ def _found(match, family, key, label, version):
             return (f'OpenVAS reported {cve_id}{where}. The check that found it reports a protocol, cipher or end-of-life setting; {cve_id} is '
                     'one of the advisories it lists as a reference.')
         if ev.get('generic_check'):
-            return (f'OpenVAS reported {cve_id}{where}. The check that found it looks for a behaviour several vendors share; {cve_id} is one of '
+            return (f'OpenVAS reported {cve_id}{where}. The check that found it looks for a behavior several vendors share; {cve_id} is one of '
                     'the advisories it lists.')
         seen = f', and read {named}{on}' if (key or ev.get('product')) and version else (f', on {named}{on}' if key else '')
         head = f'OpenVAS reported {cve_id}{where}{seen}.'
@@ -677,6 +732,11 @@ def _found(match, family, key, label, version):
                 else f'The Java runtime on this host stated {_plain(ev.get("reading"), 120) or named}.')
     elif match.source == 'build_range':
         head = f'This appliance\'s build was read only as a range: {_plain(ev.get("reading"), 160) or named}.'
+    elif match.source == 'product':
+        head = _plain(ev.get('note'), 300) or f'Seen as {named}; the version cannot be read from outside.'
+    elif match.source == 'windows' and isinstance(ev.get('httpsys'), dict):
+        head = (f'This host answers through Windows HTTP.sys ({_plain(ev.get("said"), 120)}), on {_plain(ev.get("release"), 160) or label}; its '
+                'update revision (the patch level) was not read.')
     elif match.source == 'windows':
         head = (f'This host runs {_plain(ev.get("release"), 60) or label}, build {_plain(ev.get("build"), 20)}, as its NTLM challenge states; its '
                 'update revision (the patch level) was not read.')
@@ -841,7 +901,7 @@ def _other_steps(match, basis, label, cve_id):
                       'fixed release the Nessus plugin names) and compare it with the fixed version. A distribution backport can keep the old '
                       'version while closing the flaw; the package changelog decides.')]
     if basis == 'generic_check':
-        return [_step(f'Check whether this host runs the product {cve_id or "the advisory"} is about. The OpenVAS check only saw a behaviour '
+        return [_step(f'Check whether this host runs the product {cve_id or "the advisory"} is about. The OpenVAS check only saw a behavior '
                       'several vendors share. If the host does not run it, close the match as a false positive and say what it runs.')]
     if basis == 'library_file':
         return [_step(f'Find where the page\'s own code calls the {label} functions the advisory names, or load a fixed {label} release: see '
@@ -888,8 +948,8 @@ def _close_notes(match, basis, family, package, binary, cve_id, label, version, 
         false = (f'Not affected{where}: {label} {version} is {fam}\'s {package} package, and its changelog names {cve_id} (`{check}`): the fix '
                  f'was backported without changing the version. {build}').replace('  ', ' ')
     elif basis == 'generic_check':
-        fixed = f'Fixed{where}: (say what was changed, for example the behaviour the OpenVAS check saw was turned off).'
-        false = (f'Not affected{where}: the OpenVAS check only saw a behaviour several vendors\' advisories share, and this host does not run the '
+        fixed = f'Fixed{where}: (say what was changed, for example the behavior the OpenVAS check saw was turned off).'
+        false = (f'Not affected{where}: the OpenVAS check only saw a behavior several vendors\' advisories share, and this host does not run the '
                  f'product {cve_id or "the advisory"} is about. It runs: ')
     else:
         fixed = f'Fixed{where}: (say what was changed, for example {label} updated to the fixed release, and how you checked it).'
@@ -1003,6 +1063,21 @@ _HEAT_RANK = {'fire': 3, 'smoke': 2, 'ice': 1}
 MAX_GROUP_CVES = 200  # the most CVEs one command names (a host past it settles the rest after the first ones are closed)
 
 
+def _one_per_cve(rows):
+    """``rows`` (sorted) with one entry per CVE: the first row of each CVE, given ``match_ids`` (every match of that CVE the group settles, on any
+    copy of the host or from any source) and ``matches`` (how many). A CVE is one line of the plan however many rows hold it."""
+    out, at = [], {}
+    for r in rows:
+        if r['cve_id'] in at:
+            first = out[at[r['cve_id']]]
+            first['match_ids'].append(r['match_id'])
+            first['matches'] += 1
+            continue
+        at[r['cve_id']] = len(out)
+        out.append({**r, 'match_ids': [r['match_id']], 'matches': 1})
+    return out
+
+
 def validate_plan(matches, hint='', heat_of=None):
     """The short list of commands for a host's owner that settles the most of its open ``matches``: one group per package that decides them
     ("Is the installed httpd package patched?"), each with its steps and the matches it resolves, ordered exploited (KEV) first, then by heat,
@@ -1055,7 +1130,7 @@ def validate_plan(matches, hint='', heat_of=None):
                               'product': _LABELS.get(key, ''), 'source': m.source})
     out = []
     for (family, package), g in groups.items():
-        rows = sorted(g['rows'], key=lambda r: (not r['kev'], -_HEAT_RANK.get(r['heat'], 0), r['cve_id'], r['match_id']))
+        rows = _one_per_cve(sorted(g['rows'], key=lambda r: (not r['kev'], -_HEAT_RANK.get(r['heat'], 0), r['cve_id'], r['match_id'])))
         cves = sorted({r['cve_id'] for r in rows}, key=lambda c: (not any(r['kev'] for r in rows if r['cve_id'] == c), c))
         if g.get('runtime') is not None:
             question = runtime_question(g['runtime'])
