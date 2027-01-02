@@ -1126,6 +1126,16 @@ def _repair_room():
     return written + asked + repairs < generation_limit('TEMPLATE_GEN_MAX_PER_DAY')
 
 
+def _then_plain_read(gate):
+    """The last step of the gate: a text nobody judged sends one plain page and nothing else (``cveFeed.request_rule``)."""
+    def judged(text, cve_id):
+        from cveFeed import request_rule
+        return gate(text, cve_id) or request_rule.problem(text)
+    judged.__doc__ = gate.__doc__
+    return judged
+
+
+@_then_plain_read
 def gate_problem(text, cve_id):
     """Why a draft fails the deterministic gate, or '': the static check, then the allowlist a Sentinel applies to every check it runs
     (``cveFeed.check_allowlist``, the same rules), then the own-target rule the validator applies later (``validation.own_target_problem``: a
@@ -1134,8 +1144,9 @@ def gate_problem(text, cve_id):
     ok, reason = static_check(text, expected_cve_id=cve_id)
     if not ok:
         return f"static check: {reason}"
+    from cveFeed import held_templates
     from cveFeed.validation import own_target_problem
-    return check_allowlist.allowlist_problem(text) or own_target_problem(text)
+    return check_allowlist.allowlist_problem(text) or own_target_problem(text) or held_templates.text_problem(text)
 
 
 # --- the deterministic clean-up of a draft, before the gate ------------------------------------------------------------------------------
@@ -1600,9 +1611,10 @@ def undecided_reason(cve):
 
 
 def skip_draft_reason(cve):
-    """Why no AI draft is worth asking for ``cve`` (no check from outside, a version match is the check, or no record says a check from outside
-    decides it), or ''."""
-    return not_remote_reason(cve) or banner_only_reason(cve) or undecided_reason(cve)
+    """Why no AI draft is worth asking for ``cve`` (no check from outside, a version match is the check, no record says a check from outside
+    decides it, or its installed check is held because it changes something on a host), or ''."""
+    from cveFeed import held_templates
+    return not_remote_reason(cve) or banner_only_reason(cve) or undecided_reason(cve) or held_templates.draft_reason(cve.cve_id)
 
 
 # The reason ``templatevalidate`` gives a draft whose fixture the AI could not write from the CVE data. Asking again for the same CVE data gets

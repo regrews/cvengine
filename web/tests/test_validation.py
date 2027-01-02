@@ -152,6 +152,7 @@ class CredentialInATemplateTests(TestCase):
 			ScanPolicy.objects.update(allow_credential_checks=True)
 			self.assertEqual(validation.installed_template_problem(login), '', everything)
 
+	@mock.patch.dict('os.environ', {'CVENGINE_ALLOW_OWNER_HELD_CHECKS': '1'})  # without the owner's switch the setting waits (tests.test_held_checks)
 	def test_the_approved_set_leaves_out_a_default_login_template_that_posts_a_body_password_until_the_switch_is_on(self):
 		"""FA-2a: the approved set a Sentinel builds from the template index (the server keeps no template files)."""
 		from dashboard.models import ScanPolicy
@@ -189,15 +190,19 @@ class CredentialInATemplateTests(TestCase):
 			self.assertTrue(ai_checks.external_problem(text))  # an external Sentinel's check
 			self.assertTrue(validation.readonly_problem(text))  # the default: nobody passes allow_credentials for generated text
 
+	@mock.patch.dict('os.environ', {'CVENGINE_ALLOW_OWNER_HELD_CHECKS': '1'})  # without the owner's switch the setting waits (tests.test_held_checks)
 	def test_a_builtin_check_with_every_template_allowed_still_needs_the_switch(self):
 		from agentapi import ai_checks
 		from dashboard.models import ScanPolicy
 		ScanPolicy.objects.create(nuclei_all_templates=True, allow_credential_checks=False)
 		hostile = self.HOSTILE['basic']
 		self.assertTrue(ai_checks.approval_problem('test', hostile, builtin=True))
-		self.assertEqual(ai_checks.approval_problem('test', self.FINE['placeholder'], builtin=True), '')
+		with mock.patch('cveFeed.request_rule.judged', return_value=True):
+			self.assertEqual(ai_checks.approval_problem('test', self.FINE['placeholder'], builtin=True), '')
 		ScanPolicy.objects.update(allow_credential_checks=True)
-		self.assertEqual(ai_checks.approval_problem('test', hostile, builtin=True), '')
+		self.assertTrue(ai_checks.approval_problem('test', hostile, builtin=True))  # no setting replaces the judgment of a text
+		with mock.patch('cveFeed.request_rule.judged', return_value=True):
+			self.assertEqual(ai_checks.approval_problem('test', hostile, builtin=True), '')
 
 	def test_the_template_policy_revisions_moved_so_hosts_are_judged_again(self):
 		self.assertNotIn(nuclei_scan.TEMPLATE_POLICY_REV, ('readonly-1', 'readonly-2', 'readonly-3', 'readonly-4'))
@@ -216,6 +221,7 @@ class AllTemplatesSettingTests(TestCase):
 		with open(os.path.join(directory, 'write.yaml'), 'w') as output:
 			output.write(GET_TEMPLATE.replace('method: GET', 'method: POST'))
 
+	@mock.patch.dict('os.environ', {'CVENGINE_ALLOW_OWNER_HELD_CHECKS': '1'})  # without the owner's switch the setting waits (tests.test_held_checks)
 	def test_the_approved_set_follows_the_setting_without_waiting_for_a_cache(self):
 		from dashboard.models import ScanPolicy
 		with using_index({'safe.yaml': GET_TEMPLATE, 'write.yaml': GET_TEMPLATE.replace('method: GET', 'method: POST')}):
@@ -226,6 +232,7 @@ class AllTemplatesSettingTests(TestCase):
 			self.assertNotEqual(first, nuclei_scan.approved_revision())
 			ScanPolicy.objects.update(nuclei_all_templates=False)
 			self.assertEqual(approved_paths(), ['safe.yaml'])
+	@mock.patch.dict('os.environ', {'CVENGINE_ALLOW_OWNER_HELD_CHECKS': '1'})  # without the owner's switch the setting waits (tests.test_held_checks)
 	def test_a_template_that_is_not_read_only_runs_for_validation_only_when_allowed(self):
 		from dashboard.models import ScanPolicy
 		ref = templategen.INSTALLED_PREFIX + 'write.yaml'
@@ -233,6 +240,7 @@ class AllTemplatesSettingTests(TestCase):
 			self.assertIn('not read-only', validation.approved_template(ref)[1])
 			ScanPolicy.objects.update(nuclei_all_templates=True)
 			self.assertEqual(validation.approved_template(ref), ('', ''))  # approved; its text is read by the Sentinel from its own image
+	@mock.patch.dict('os.environ', {'CVENGINE_ALLOW_OWNER_HELD_CHECKS': '1'})  # without the owner's switch the setting waits (tests.test_held_checks)
 	def test_the_coverage_key_changes_with_the_setting(self):
 		from dashboard.models import ScanPolicy
 		with using_index({'safe.yaml': GET_TEMPLATE}), mock.patch('cveFeed.validation.resolve_template', return_value=(templategen.INSTALLED_PREFIX + 'safe.yaml', '')):

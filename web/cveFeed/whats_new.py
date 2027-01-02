@@ -15,6 +15,18 @@ import re
 SHOWN = 4
 
 RELEASES = {
+    '1.5.6.2': [
+        # CHANGELOG v1.5.6.2, Security: "**A check that nobody judged sends one plain page and nothing else.**"
+        {'text': 'A check written by the AI now runs only if it reads one plain page. Anything more waits until it has been judged.', 'link': 'findings'},
+    ],
+    '1.5.6.1': [
+        # CHANGELOG v1.5.6.1, Security: "**Scans no longer run checks that change something on a host.**"
+        {'text': 'Scans now run only checks that read. A flaw whose only check would change the host stays open until it is decided another way.', 'link': 'findings'},
+    ],
+    '1.5.6': [
+        # CHANGELOG v1.5.6, Fixed: "**An idle CVE feed worker gives its memory back.**"
+        {'text': 'Scans no longer stay paused because a background feed worker kept its memory.', 'link': 'findings'},
+    ],
     '1.5.5': [
         # CHANGELOG v1.5.5, Sentinel: "**The built-in scanner and the server's scanner library pin Sentinel v1.5.2**" (the FortiWeb check, CVE-2026-142383)
         {'text': 'A new check finds the exploited Fortinet FortiWeb authentication bypass, which CISA lists as exploited.', 'link': 'findings'},

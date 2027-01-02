@@ -122,6 +122,17 @@ def _approved_generated(text):
     return row is not None and templategen.static_check(text, expected_cve_id=row.cve_entry.cve_id)[0]
 
 
+def _plain_read_only(approval):
+    """What the approval of a check's text never lifts: a text that was not judged sends one plain page and nothing else (``cveFeed.request_rule``). Asked at
+    every dispatch, every hand-out and every answer to a Sentinel, so a check that was approved before this rule existed is stopped as well."""
+    @functools.wraps(approval)
+    def approved(mode, text, *args, **kwargs):
+        from cveFeed import request_rule
+        return approval(mode, text, *args, **kwargs) or request_rule.problem(text)
+    return approved
+
+
+@_plain_read_only
 def approval_problem(mode, text, builtin=True, project=None, targets=None):
     """Why the server does not approve ``text`` for a check in ``mode``, or "".
 
@@ -129,9 +140,12 @@ def approval_problem(mode, text, builtin=True, project=None, targets=None):
     read-only text, else any text when Settings allows every template (an installed template is sent by path instead: ``installed_problem``).
     For a Sentinel that is not the built-in scanner: the content rules (``content_problem``) and then the approval record of exactly this text,
     bound to the task's tenant and targets (``binding_problem``)."""
-    from cveFeed import templategen, validation
+    from cveFeed import held_templates, templategen, validation
     if mode not in MODES or not isinstance(text, str) or not text:
         return 'template not validated: not a check'
+    held = held_templates.text_problem(text)  # it sends the request of a held template: only the owner can allow it, whatever approved it
+    if held:
+        return held
     if not builtin:
         return content_problem(mode, text) or binding_problem(mode, text, project, targets)
     if mode == 'validate':
